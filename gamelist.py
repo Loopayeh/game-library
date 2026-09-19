@@ -36,6 +36,10 @@ SHOP_NAME = "Loopayeh"
 
 APP_VERSION = "v1.0.0"  # bump on every release — the updater compares this
 UPDATE_REPO = "Loopayeh/game-list"
+SUPPORT_ADDR = "0x839a30D52Ef7D2b53e818b9931efd7FE6F472e50"  # USDT (BEP-20)
+SUPPORT_URL = ("https://link.trustwallet.com/send?coin=20000714&address="
+               "0x839a30D52Ef7D2b53e818b9931efd7FE6F472e50"
+               "&token_id=0x55d398326f99059fF775485246999027B3197955")
 UPDATE_EXE = "GameList.exe"
 
 
@@ -406,6 +410,123 @@ def scan_folder(root, workers=8, progress=None, cache=None, save=True,
     return items, errors
 
 
+def sanitize_filename_part(s, limit=120):
+    """Make a string safe for a Windows file/folder name. Never raises."""
+    try:
+        s = str(s or "")
+    except Exception:
+        return ""
+    s = "".join(ch if ch not in '<>:"/\\|?*' and ord(ch) >= 32 else " "
+                for ch in s)
+    s = " ".join(s.split())
+    s = s.strip(" .")
+    if len(s) > limit:
+        s = s[:limit].rstrip(" .")
+    return s
+
+
+_REGION_SHORT = {"Europe": "EU", "Americas": "US", "Japan": "JP", "Asia": "AS"}
+
+
+def normalize_version(ver):
+    """Clean version for filenames: '04.040.100' -> '4.40.100'.
+
+    First segment always unpadded; other segments only unpadded when
+    longer than 2 chars (keeps conventional '1.06' / '1.00').
+    Same as pkg-viewer. Never raises.
+    """
+    try:
+        segs = str(ver).strip().split(".")
+        out = []
+        for i, s in enumerate(segs):
+            s = s.strip()
+            if s.isdigit() and (i == 0 or len(s) > 2):
+                s = str(int(s))
+            if s != "":
+                out.append(s)
+        return ".".join(out)
+    except Exception:
+        try:
+            return str(ver).strip()
+        except Exception:
+            return ""
+
+
+def build_clean_name_from_item(it):
+    """Title - TID - vVersion - Region (same as pkg-viewer)."""
+    try:
+        title = str(it.get("title") or "").strip()
+        tid = str(it.get("title_id") or "").strip()
+        ver = str(it.get("version") or "").strip()
+        if ver[:1].lower() == "v":
+            ver = ver[1:]
+        ver = normalize_version(ver)
+        region = str(it.get("region") or "").strip()
+        region = _REGION_SHORT.get(region, region)
+        parts = []
+        if title and title != "-":
+            parts.append(title)
+        if tid and tid != "-" and tid != title:
+            parts.append(tid)
+        if ver and ver != "-":
+            parts.append("v" + ver)
+        if region and region != "-":
+            parts.append(region)
+        if not parts:
+            return ""
+        return sanitize_filename_part(" - ".join(parts))
+    except Exception:
+        return ""
+
+
+def default_batch_log():
+    import datetime as _dt
+    return os.path.abspath(
+        f"batch_rename_{_dt.datetime.now():%Y%m%d_%H%M%S}.log")
+
+
+def parse_revert_log(path):
+    """Read batch_rename log. Returns [(current, restore)]. Never raises."""
+    pairs = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.rstrip("\n")
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) != 2:
+                    continue
+                old, new = parts[0].strip(), parts[1].strip()
+                if old and new:
+                    pairs.append((new, old))
+    except Exception:
+        return []
+    return pairs
+
+
+def apply_revert(pairs, only_existing=True):
+    """Rename current names back. Returns (reverted, skipped)."""
+    reverted, skipped = [], []
+    for current, restore in pairs or []:
+        if os.path.normcase(current) == os.path.normcase(restore):
+            continue
+        if only_existing and not os.path.exists(current):
+            skipped.append((current, "current file not found"))
+            continue
+        if os.path.exists(restore):
+            skipped.append((current, "target exists: "
+                            + os.path.basename(restore)))
+            continue
+        try:
+            os.rename(current, restore)
+        except Exception as e:
+            skipped.append((current, str(e)))
+            continue
+        reverted.append((current, restore))
+    return reverted, skipped
+
+
 LIB_EXT = ".gamelist"
 
 
@@ -677,10 +798,135 @@ def _local_logo(size=(40, 40)):
         return None
     except Exception:
         return None
-BG, CARD, CARD2, ACCENT = "#171717", "#202020", "#2a2a2a", "#91c8f6"
+
+
+def _round_logo(size=(38, 38)):
+    """Logo itself with rounded corners (sender radius ratio).
+
+    Not a circle badge — just the logo.png with its corners rounded
+    so it blends into the dark header. Returns a PIL RGBA image.
+    """
+    try:
+        from PIL import Image as _I, ImageDraw as _D
+        here = os.path.dirname(os.path.abspath(__file__))
+        cands = [os.path.join(os.getcwd(), "assets", "logo.png"),
+                 os.path.join(here, "assets", "logo.png")]
+        import sys as _sys
+        if getattr(_sys, "frozen", False):
+            cands.insert(0, os.path.join(os.path.dirname(_sys.executable),
+                                         "assets", "logo.png"))
+            try:
+                cands.insert(0, os.path.join(_sys._MEIPASS, "assets",
+                                             "logo.png"))
+            except Exception:
+                pass
+        src = None
+        for p in cands:
+            if os.path.isfile(p):
+                src = p
+                break
+        if src is None:
+            return None
+        w, h = size
+        im = _I.open(src).convert("RGBA").resize((w, h), _I.LANCZOS)
+        radius = max(4, round(min(w, h) * 0.24))  # sender CornerRadius ratio
+        mask = _I.new("L", (w, h), 0)
+        _D.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1],
+                                        radius=radius, fill=255)
+        im.putalpha(mask)
+        return im
+    except Exception:
+        return None
+BG, CARD, CARD2, ACCENT = "#171717", "#202020", "#2a2a2a", "#4f8ef7"
 TEXT, MUTED = "#f1f3f8", "#8b93a5"
 FONT = ("Segoe UI", 10)
+FONT_BIG = ("Segoe UI", 18, "bold")
+FONT_MID = ("Segoe UI", 11, "bold")
 FONT_SMALL = ("Segoe UI", 9)
+FONT_BADGE = ("Segoe UI", 9, "bold")
+
+# --- Rounded buttons + pills (same as pkg-viewer, THEME.md) ---
+_RBTN_RADIUS = 4
+_RBTN_PAD = {"accent": (16, 9), "ghost": (12, 7)}
+_RBTN_FACE = {
+    "accent": {"face": "#4f8ef7", "hover": "#6fa8ff", "pressed": "#3b70c9",
+               "fg": "#171717", "disabled_face": "#2a2a2a",
+               "disabled_fg": "#8b93a5"},
+    "ghost": {"face": "#404040", "hover": "#2c3342", "pressed": "#333a44",
+              "fg": "#f1f3f8", "disabled_face": "#2a2a2a",
+              "disabled_fg": "#8b93a5"},
+}
+
+
+def _rbtn_kind_of(style):
+    return "ghost" if style and "Ghost" in style else "accent"
+
+
+def _rbtn_face_image(w, h, radius, color):
+    from PIL import Image as _PI, ImageDraw as _PD
+    _s = 3
+    _img = _PI.new("RGBA", (w * _s, h * _s), (0, 0, 0, 0))
+    _PD.Draw(_img).rounded_rectangle([0, 0, w * _s - 1, h * _s - 1],
+                                     radius=radius * _s, fill=color)
+    return _img.resize((w, h), _PI.LANCZOS)
+
+
+def mkbtn(parent, text="", style="Accent.TButton", command=None,
+          bg="#171717", font=FONT, **kw):
+    """Rounded button per THEME.md; falls back to ttk when PIL missing."""
+    try:
+        import tkinter as _tk
+        import tkinter.font as _tkfont
+        from PIL import Image as _PI, ImageTk as _PIT
+        _kind = _rbtn_kind_of(style)
+        _pal, _pad = _RBTN_FACE[_kind], _RBTN_PAD[_kind]
+        _f = _tkfont.Font(font=font)
+        _btn = _tk.Button(parent, text=text, font=font, fg=_pal["fg"],
+                          activeforeground=_pal["fg"], bg=bg,
+                          activebackground=bg, borderwidth=0, relief="flat",
+                          highlightthickness=0, padx=0, pady=0,
+                          cursor="hand2", compound="center",
+                          command=command, **kw)
+        def _face(_c):
+            _tw = _f.measure(text) if text else 0
+            _lh = _f.metrics("linespace")
+            _w = max(_tw + 2 * _pad[0], 2 * _RBTN_RADIUS + 12)
+            _h = _lh + 2 * _pad[1]
+            return _PIT.PhotoImage(
+                _rbtn_face_image(_w, _h, _RBTN_RADIUS, _c))
+        _imgs = {"normal": _face(_pal["face"]),
+                 "hover": _face(_pal["hover"]),
+                 "pressed": _face(_pal["pressed"])}
+        _btn.configure(image=_imgs["normal"], width=_imgs["normal"].width(),
+                       height=_imgs["normal"].height())
+        _btn._imgs = _imgs
+        _btn.bind("<Enter>",
+                  lambda _e: _btn.configure(image=_imgs["hover"]))
+        _btn.bind("<Leave>",
+                  lambda _e: _btn.configure(image=_imgs["normal"]))
+        _btn.bind("<ButtonPress-1>",
+                  lambda _e: _btn.configure(image=_imgs["pressed"]))
+        _btn.bind("<ButtonRelease-1>",
+                  lambda _e: _btn.configure(image=_imgs["hover"]))
+        return _btn
+    except Exception:
+        from tkinter import ttk as _ttk
+        return _ttk.Button(parent, text=text, style=style,
+                           command=command, **kw)
+
+
+def _dark_titlebar(root):
+    """Native dark titlebar; call after deiconify()+update() (THEME.md)."""
+    try:
+        import ctypes as _ct
+        _hwnd = _ct.windll.user32.GetParent(root.winfo_id())
+        _dark = _ct.c_int(1)
+        if _ct.windll.dwmapi.DwmSetWindowAttribute(
+                _hwnd, 20, _ct.byref(_dark), _ct.sizeof(_dark)) != 0:
+            _ct.windll.dwmapi.DwmSetWindowAttribute(
+                _hwnd, 19, _ct.byref(_dark), _ct.sizeof(_dark))
+    except Exception:
+        pass
 
 
 def run_gui():
@@ -696,17 +942,40 @@ def run_gui():
              "sort": "size", "fmts": list(FMTS), "pdf_theme": "dark"}
 
     root = tk.Tk()
+    try:
+        root.withdraw()  # no white flash; show after layout (pkg-viewer)
+    except Exception:
+        pass
     root.title("Game List %s  •  PS3 / PS4 / PS5  •  by Loopayeh" % APP_VERSION)
     try:
         import sys as _sys
-        _ic = os.path.join(getattr(_sys, "_MEIPASS",
-                           os.path.dirname(_sys.executable)
-                           if getattr(_sys, "frozen", False) else "."),
-                           "assets", "logo.ico")
-        if os.path.isfile(_ic):
-            root.iconbitmap(_ic)
+        _here = os.path.dirname(os.path.abspath(__file__))
+        _icocands = [os.path.join(_here, "assets", "logo.ico"),
+                     os.path.join(os.getcwd(), "assets", "logo.ico")]
+        if getattr(_sys, "frozen", False):
+            _exedir = os.path.dirname(_sys.executable)
+            _icocands[1:1] = [os.path.join(_exedir, "assets", "logo.ico")]
+            try:
+                _icocands.insert(0, os.path.join(_sys._MEIPASS, "assets",
+                                                 "logo.ico"))
+            except Exception:
+                pass
+        for _ic in _icocands:
+            if os.path.isfile(_ic):
+                root.iconbitmap(_ic)
+                break
+        else:
+            raise FileNotFoundError("no ico")
     except Exception:
-        pass
+        try:  # PNG fallback (also fixes taskbar icon without .ico)
+            _lg = _local_logo((48, 48))
+            if _lg is not None:
+                from PIL import ImageTk as _ITk2
+                _iph = _ITk2.PhotoImage(_lg)
+                root.iconphoto(True, _iph)
+                state["icon_photo"] = _iph
+        except Exception:
+            pass
     root.geometry("1060x700")
     root.configure(bg=BG)
     root.minsize(900, 600)
@@ -718,30 +987,61 @@ def run_gui():
         pass
     style.configure("TFrame", background=BG)
     style.configure("Card.TFrame", background=CARD)
+    style.configure("Card2.TFrame", background=CARD2)
     style.configure("TLabel", background=BG, foreground=TEXT, font=FONT)
     style.configure("Card.TLabel", background=CARD, foreground=TEXT, font=FONT)
+    style.configure("Title.Card.TLabel", background=CARD, foreground=TEXT,
+                    font=FONT_BIG)
     style.configure("Muted.TLabel", background=BG, foreground=MUTED, font=FONT_SMALL)
+    style.configure("Muted.Card.TLabel", background=CARD, foreground=MUTED,
+                    font=FONT_SMALL)
     style.configure("Accent.TButton", background=ACCENT, foreground="#171717",
                     font=FONT, borderwidth=0, padding=(16, 9))
-    style.map("Accent.TButton", background=[("active", "#7ab5e8")])
+    style.map("Accent.TButton", background=[("active", "#6fa8ff")])
     style.configure("Ghost.TButton", background="#404040", foreground=TEXT,
                     font=FONT, borderwidth=0, padding=(12, 7))
-    style.map("Ghost.TButton", background=[("active", "#4d4d4d")])
+    style.map("Ghost.TButton", background=[("active", "#2c3342")])
     style.configure("Drive.TButton", background="#b693f1", foreground="#171717",
                     font=FONT, borderwidth=0, padding=(12, 7))
     style.map("Drive.TButton", background=[("active", "#a17fe8")])
     style.configure("Treeview", background=CARD, fieldbackground=CARD,
-                    foreground=TEXT, font=FONT, rowheight=30, borderwidth=0)
+                    foreground=TEXT, font=FONT, rowheight=26, borderwidth=0,
+                    relief="flat", lightcolor=CARD, darkcolor=CARD,
+                    bordercolor=CARD)
     style.configure("Treeview.Heading", background=CARD2, foreground=MUTED,
-                    font=FONT_SMALL)
+                    font=FONT_SMALL, relief="flat", borderwidth=0,
+                    lightcolor=CARD2, darkcolor=CARD2)
+    style.configure("TCombobox", fieldbackground=CARD2, background=CARD2,
+                    foreground=TEXT, arrowcolor=MUTED)
+    style.map("TCombobox",
+              fieldbackground=[("readonly", CARD2)],
+              foreground=[("readonly", TEXT)],
+              background=[("readonly", CARD2)],
+              selectbackground=[("readonly", ACCENT)],
+              selectforeground=[("readonly", "#171717")])
+    root.option_add("*TCombobox*Listbox.background", CARD)
+    root.option_add("*TCombobox*Listbox.foreground", TEXT)
+    root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+    root.option_add("*TCombobox*Listbox.selectForeground", "#171717")
+    root.option_add("*TCombobox*Entry.background", CARD2)
+    root.option_add("*TCombobox*Entry.foreground", TEXT)
+    root.option_add("*TCombobox*Entry.selectBackground", ACCENT)
+    root.option_add("*TCombobox*Entry.selectForeground", "#171717")
+    root.option_add("*TCombobox*Entry.insertBackground", TEXT)
+    style.map("Treeview.Heading", background=[("active", CARD2)])
     style.map("Treeview", background=[("selected", ACCENT)],
               foreground=[("selected", "#171717")])
+    style.configure("Vertical.TScrollbar", background=CARD2, troughcolor=BG,
+                    bordercolor=BG, lightcolor=CARD2, darkcolor=CARD2,
+                    arrowcolor=MUTED, relief="flat", borderwidth=0,
+                    arrowsize=13)
 
-    toolbar = ttk.Frame(root, padding=(16, 12, 16, 4))
+    # header: slim toolbar (pkg-viewer style)
+    toolbar = ttk.Frame(root, padding=(16, 12))
     toolbar.pack(fill="x")
     header = toolbar
     try:
-        _lg = _local_logo((36, 36))
+        _lg = _round_logo((38, 38))
         if _lg is not None:
             from PIL import ImageTk as _ITk
             _lph = _ITk.PhotoImage(_lg)
@@ -751,21 +1051,23 @@ def run_gui():
     except Exception:
         pass
     ttk.Label(header, text="Scan:", style="Muted.TLabel").pack(side="left")
-    ttk.Button(header, text="Browse...", style="Ghost.TButton",
-               command=lambda: browse()).pack(side="left", padx=(6, 0))
-    ttk.Button(header, text="Scan", style="Accent.TButton",
-               command=lambda: scan_now()).pack(side="left", padx=(8, 0))
-    ttk.Button(header, text="Drives...", style="Drive.TButton",
-               command=lambda: scan_drives()).pack(side="left", padx=(8, 0))
+    mkbtn(header, text="Browse...", style="Ghost.TButton",
+          command=lambda: browse()).pack(side="left", padx=(6, 0))
+    mkbtn(header, text="Scan", style="Ghost.TButton",
+          command=lambda: scan_now()).pack(side="left", padx=(8, 0))
+    ttk.Separator(header, orient="vertical").pack(side="left", fill="y",
+                                                  padx=(12, 6), pady=2)
+    mkbtn(header, text="Drives...", style="Accent.TButton", font=FONT_MID,
+          command=lambda: scan_drives()).pack(side="left", padx=(2, 0))
     ttk.Separator(header, orient="vertical").pack(side="left", fill="y",
                                                   padx=(12, 6), pady=2)
     ttk.Label(header, text="PDF:", style="Muted.TLabel").pack(side="left")
-    ttk.Button(header, text="Export PDF", style="Ghost.TButton",
-               command=lambda: export()).pack(side="left", padx=(6, 0))
-    ttk.Button(header, text="TXT", style="Ghost.TButton",
-               command=lambda: export_txt_ui()).pack(side="left", padx=(6, 0))
-    ttk.Button(header, text="Copy", style="Ghost.TButton",
-               command=lambda: copy_txt_ui()).pack(side="left", padx=(6, 0))
+    mkbtn(header, text="Export PDF", style="Ghost.TButton",
+          command=lambda: export()).pack(side="left", padx=(6, 0))
+    mkbtn(header, text="TXT", style="Ghost.TButton",
+          command=lambda: export_txt_ui()).pack(side="left", padx=(6, 0))
+    mkbtn(header, text="Copy", style="Ghost.TButton",
+          command=lambda: copy_txt_ui()).pack(side="left", padx=(6, 0))
     themevar = tk.StringVar(value="dark")
     themebox = ttk.Combobox(header, textvariable=themevar, state="readonly",
                             width=7, values=["dark", "light"])
@@ -778,11 +1080,12 @@ def run_gui():
                                                   padx=(12, 6), pady=2)
     ttk.Label(header, text="Library:", style="Muted.TLabel").pack(
         side="left")
-    ttk.Button(header, text="Save lib", style="Ghost.TButton",
-               command=lambda: save_lib()).pack(side="left", padx=(6, 0))
-    ttk.Button(header, text="Open lib", style="Ghost.TButton",
-               command=lambda: open_lib()).pack(side="left", padx=(8, 0))
-    filterbar = ttk.Frame(root, padding=(16, 2, 16, 4))
+    mkbtn(header, text="Save lib", style="Ghost.TButton",
+          command=lambda: save_lib()).pack(side="left", padx=(6, 0))
+    mkbtn(header, text="Open lib", style="Ghost.TButton",
+          command=lambda: open_lib()).pack(side="left", padx=(8, 0))
+    # filter row: plain BG so checkbuttons/labels blend (no patch behind)
+    filterbar = ttk.Frame(root, padding=(16, 10))
     filterbar.pack(fill="x")
     header = filterbar
     ttk.Label(header, text="Sort:", style="Muted.TLabel").pack(side="left")
@@ -853,19 +1156,52 @@ def run_gui():
     ttk.Label(searchframe, text="Search:", style="Muted.TLabel").pack(
         side="left")
     searchvar = tk.StringVar(value="")
-    searchbox = ttk.Entry(searchframe, textvariable=searchvar, width=24)
-    searchbox.pack(side="left", padx=(6, 0))
+    # sender-style field: CARD2 flat box, ACCENT focus border, watermark
+    searchbox = tk.Entry(searchframe, textvariable=searchvar, width=26,
+                         bg=CARD2, fg=TEXT, font=FONT, relief="flat",
+                         highlightthickness=1, highlightbackground=CARD2,
+                         highlightcolor=ACCENT, insertbackground=TEXT)
+    searchbox.pack(side="left", padx=(6, 0), ipady=4)
+    _SEARCH_HINT = "Title or Title ID..."
+    _hint_on = [True]
+
+    def _hint_show():
+        _hint_on[0] = True
+        searchbox.config(fg=MUTED)
+        if not searchvar.get():
+            searchbox.delete(0, "end")
+            searchbox.insert(0, _SEARCH_HINT)
+
+    def _hint_hide(_e=None):
+        if _hint_on[0]:
+            _hint_on[0] = False
+            searchbox.delete(0, "end")
+            searchbox.config(fg=TEXT)
+
+    _hint_show()
+    searchbox.bind("<FocusIn>", _hint_hide)
+    searchbox.bind("<FocusOut>",
+                   lambda _e: _hint_show() if not searchvar.get().strip()
+                   or searchvar.get() == _SEARCH_HINT else None)
+
     def _clear_search():
         searchvar.set("")
+        _hint_show()
         refresh()
         try:
             searchbox.focus_set()
         except Exception:
             pass
-    ttk.Button(searchframe, text="\u00d7", width=2, style="Ghost.TButton",
-               command=_clear_search).pack(side="left", padx=(4, 0))
-    searchbox.bind("<KeyRelease>", lambda _e: refresh())
+    mkbtn(searchframe, text="\u00d7", style="Ghost.TButton",
+          command=_clear_search).pack(side="left", padx=(4, 0))
+
+    def _on_search_key(_e):
+        if searchvar.get() == _SEARCH_HINT:
+            return
+        refresh()
+    searchbox.bind("<KeyRelease>", _on_search_key)
     state["searchvar"] = searchvar
+    state["_search_hint"] = _SEARCH_HINT
 
     body = ttk.Frame(root, padding=(16, 4))
     body.pack(fill="both", expand=True)
@@ -890,12 +1226,38 @@ def run_gui():
     pickvar = tk.StringVar(value="")
     tk.Label(left, textvariable=pickvar, bg=CARD, fg="#9efd88",
              font=("Segoe UI", 10, "bold")).pack(anchor="w")
-    ttk.Button(left, text="Open folder", style="Ghost.TButton",
-               command=lambda: open_folder()).pack(anchor="w",
-                                                   pady=(10, 0))
-    ttk.Button(left, text="Select all", style="Ghost.TButton",
-               command=lambda: select_all()).pack(anchor="w",
-                                                  pady=(6, 0))
+    # action buttons: 2-column grid so all stay visible (no overflow)
+    btnframe = tk.Frame(left, bg=CARD)
+    btnframe.pack(anchor="w", pady=(10, 0), fill="x")
+    btnframe.columnconfigure(0, weight=1)
+    btnframe.columnconfigure(1, weight=1)
+    mkbtn(btnframe, text="Open folder", style="Ghost.TButton", bg=CARD,
+          command=lambda: open_folder()).grid(row=0, column=0,
+                                              padx=(0, 4), pady=(0, 6),
+                                              sticky="ew")
+    mkbtn(btnframe, text="Select all", style="Ghost.TButton", bg=CARD,
+          command=lambda: select_all()).grid(row=0, column=1,
+                                             pady=(0, 6), sticky="ew")
+    renamebtn = mkbtn(btnframe, text="Rename", style="Ghost.TButton",
+                      bg=CARD, command=lambda: show_rename())
+    renamebtn.grid(row=1, column=0, padx=(0, 4), pady=(0, 6), sticky="ew")
+    batchbtn = mkbtn(btnframe, text="Batch", style="Ghost.TButton",
+                     bg=CARD, command=lambda: show_batch())
+    batchbtn.grid(row=1, column=1, pady=(0, 6), sticky="ew")
+    revertbtn = mkbtn(btnframe, text="Revert...", style="Ghost.TButton",
+                      bg=CARD, command=lambda: show_revert())
+    revertbtn.grid(row=2, column=0, padx=(0, 4), sticky="ew")
+    undobtn = mkbtn(btnframe, text="Undo", style="Ghost.TButton",
+                    bg=CARD, command=lambda: undo_last_rename())
+    undobtn.grid(row=2, column=1, sticky="ew")
+    try:
+        undobtn.config(state="disabled")
+    except Exception:
+        pass
+    state["renamebtn"] = renamebtn
+    state["undobtn"] = undobtn
+    state["undo_stack"] = []
+    state["last_batch_log"] = ""
     state["checked"] = set()
     state["pick_order"] = []
     state["pending"] = ""
@@ -939,18 +1301,51 @@ def run_gui():
     tree.pack(side="left", fill="both", expand=True)
     sb.pack(side="left", fill="y")
 
-    bottombar = ttk.Frame(root)
+    bottombar = ttk.Frame(root, style="Card.TFrame", padding=(8, 4))
     bottombar.pack(fill="x", side="bottom")
     statusvar = tk.StringVar(value="Ready")
-    tk.Label(bottombar, textvariable=statusvar, bg=BG, fg=MUTED,
+    tk.Label(bottombar, textvariable=statusvar, bg=CARD, fg=MUTED,
              font=FONT_SMALL, anchor="w", padx=12, pady=6).pack(
                  side="left", fill="x", expand=True)
-    ttk.Button(bottombar, text="Check updates", style="Ghost.TButton",
-               command=lambda: check_updates(manual=True)).pack(
-                   side="right", padx=(0, 12), pady=4)
-    ttk.Button(bottombar, text="About", style="Ghost.TButton",
+    mkbtn(bottombar, text="Check updates", style="Ghost.TButton", bg=CARD,
+          command=lambda: check_updates(manual=True)).pack(
+              side="right", padx=(0, 12), pady=4)
+    mkbtn(bottombar, text="About", style="Ghost.TButton", bg=CARD,
                command=lambda: show_about()).pack(
                    side="right", padx=(0, 8), pady=4)
+    # footer priority: dock it before the expanding body so Check
+    # updates / About never get pushed out of the window
+    try:
+        body.pack_forget()
+        bottombar.pack_forget()
+        bottombar.pack(fill="x", side="bottom")
+        body.pack(fill="both", expand=True)
+    except Exception:
+        pass
+
+    def _center_on_root(dlg, w=None, h=None):
+        try:
+            dlg.update_idletasks()
+            try:
+                root.update_idletasks()
+                rx, ry = root.winfo_rootx(), root.winfo_rooty()
+                rw, rh = root.winfo_width(), root.winfo_height()
+            except Exception:
+                rx, ry, rw, rh = 0, 0, 0, 0
+            dw = w or dlg.winfo_reqwidth()
+            dh = h or dlg.winfo_reqheight()
+            if rw > 1 and rh > 1:
+                x = rx + max(0, (rw - dw) // 2)
+                y = ry + max(0, (rh - dh) // 2)
+            else:
+                x = max(0, (dlg.winfo_screenwidth() - dw) // 2)
+                y = max(0, (dlg.winfo_screenheight() - dh) // 2)
+            if w and h:
+                dlg.geometry("%dx%d+%d+%d" % (w, h, x, y))
+            else:
+                dlg.geometry("+%d+%d" % (x, y))
+        except Exception:
+            pass
 
     def show_about():
         import webbrowser as _wb
@@ -960,21 +1355,83 @@ def run_gui():
         _ab.transient(root)
         _ab.grab_set()
         _ab.resizable(False, False)
+        _logo = None
+        try:
+            from PIL import Image as _Img, ImageTk as _ImgTk
+            import os as _os
+            _base = getattr(sys, "_MEIPASS", _os.path.dirname(
+                _os.path.abspath(__file__)))
+            _cands = [_os.path.join(_base, "assets_about.png"),
+                      _os.path.join(_base, "assets", "assets_about.png"),
+                      _os.path.join(_os.getcwd(), "assets",
+                                    "assets_about.png")]
+            _p = next((_c for _c in _cands if _os.path.exists(_c)), None)
+            if _p is not None:
+                _im = _Img.open(_p).convert("L")
+                # crop to the dark mark, drop the white page background
+                _bbox = _im.point(lambda v: 255 if v < 128 else 0).getbbox()
+                if _bbox:
+                    _im = _im.crop(_bbox)
+                # dark mark -> near-white, background -> transparent (dark dialog)
+                _a = _im.point(lambda v: 255 - v)
+                _im = _Img.merge("RGBA", (_Img.new("L", _im.size, 0xf1),
+                                          _Img.new("L", _im.size, 0xf3),
+                                          _Img.new("L", _im.size, 0xf8), _a))
+                _w = 190
+                _h = max(1, round(_im.size[1] * _w / _im.size[0]))
+                _logo = _ImgTk.PhotoImage(_im.resize((_w, _h), _Img.LANCZOS))
+        except Exception:
+            _logo = None
+        if _logo is not None:
+            tk.Label(_ab, image=_logo, bg=CARD).pack(padx=36, pady=(20, 0))
+            _ab._logo_ref = _logo
         tk.Label(_ab, text="Game List %s" % APP_VERSION,
-                 bg=CARD, fg=TEXT, font=FONT).pack(padx=36, pady=(20, 0))
+                 bg=CARD, fg=TEXT, font=FONT).pack(padx=36, pady=(12, 0))
         tk.Label(_ab, text="by Loopayeh",
                  bg=CARD, fg=MUTED, font=FONT_SMALL).pack(pady=(2, 0))
         tk.Label(_ab, text="Browse your PS3 / PS4 / PS5 game archive.",
                  bg=CARD, fg=TEXT, font=FONT_SMALL).pack(padx=36,
                                                          pady=(12, 0))
+        tk.Label(_ab, text="If you enjoy what I build and want to support my work,\n"
+                              "you can donate",
+                 bg=CARD, fg=TEXT, font=FONT_SMALL, justify="center").pack(padx=36,
+                                                                          pady=(12, 0))
+        tk.Label(_ab, text="Every bit of support means a lot.\U0001F499",
+                 bg=CARD, fg=TEXT, font=FONT_SMALL).pack(pady=(2, 0))
+        tk.Label(_ab, text="USDT (BEP-20) — click address to copy:",
+                 bg=CARD, fg=MUTED, font=FONT_SMALL).pack(pady=(8, 0))
+        _addr = tk.Label(_ab, text=SUPPORT_ADDR,
+                         bg=CARD, fg=TEXT, font=FONT_SMALL, cursor="hand2")
+        _addr.pack(pady=(2, 0))
+
+        def _copy_addr(_e=None):
+            try:
+                _ab.clipboard_clear()
+                _ab.clipboard_append(SUPPORT_ADDR)
+                _addr.config(text="copied ✓")
+                _ab.after(1200, lambda: _addr.config(text=SUPPORT_ADDR))
+            except Exception:
+                pass
+        _addr.bind("<Button-1>", _copy_addr)
         _links = ttk.Frame(_ab, style="Card.TFrame")
         _links.pack(pady=(14, 0))
-        ttk.Button(_links, text="Links", style="Ghost.TButton",
-                   command=lambda: _wb.open(
-                       "https://loopayeh.github.io")).pack(
-                           side="left")
-        ttk.Button(_ab, text="Close", style="Accent.TButton",
-                   command=_ab.destroy).pack(pady=(16, 20))
+        mkbtn(_links, text="Links  ↗", style="Ghost.TButton", bg=CARD,
+               command=lambda: _wb.open(
+                   "https://loopayeh.github.io/")).pack(side="left", ipadx=10, ipady=4)
+        mkbtn(_links, text="Support  ↗", style="Ghost.TButton", bg=CARD,
+               command=lambda: _wb.open(SUPPORT_URL)).pack(side="left", ipadx=10, ipady=4)
+        mkbtn(_ab, text="Close", style="Accent.TButton", bg=CARD,
+               command=_ab.destroy).pack(pady=(16, 20))
+        # center over main window instead of top-left corner
+        try:
+            _ab.update_idletasks()
+            _rx, _ry = root.winfo_x(), root.winfo_y()
+            _rw, _rh = root.winfo_width(), root.winfo_height()
+            _aw, _ah = _ab.winfo_width(), _ab.winfo_height()
+            _ab.geometry("+%d+%d" % (_rx + (_rw - _aw) // 2,
+                                     _ry + (_rh - _ah) // 2))
+        except Exception:
+            pass
 
     def check_updates(manual=False):
         """Check GitHub releases for a newer build (stdlib only)."""
@@ -1020,6 +1477,10 @@ def run_gui():
             dlg.transient(root)
             dlg.grab_set()
         except Exception:
+            pass
+        try:
+            _center_on_root(dlg)
+        except NameError:
             pass
         tk.Label(dlg, text="A new version is available:", bg=BG, fg=MUTED,
                  font=FONT_SMALL).pack(anchor="w", padx=16, pady=(14, 2))
@@ -1110,6 +1571,10 @@ def run_gui():
         dlg.configure(bg=BG)
         dlg.transient(root)
         dlg.grab_set()
+        try:
+            _center_on_root(dlg)
+        except NameError:
+            pass
         ttk.Label(dlg, text="Tick the drives to scan:",
                   style="Muted.TLabel").pack(anchor="w", padx=16,
                                              pady=(14, 6))
@@ -1177,6 +1642,8 @@ def run_gui():
         _sv = state.get("searchvar")
         if _sv is not None:
             _q = _sv.get().strip().lower()
+            if _q == (state.get("_search_hint") or "").lower():
+                _q = ""  # watermark text is not a real query
             if _q:
                 items = [it for it in items
                          if _q in (it.get("title") or "").lower()
@@ -1645,7 +2112,7 @@ def run_gui():
             return
         try:
             im = PILImage.open(io.BytesIO(cv)).convert("RGB")
-            im.thumbnail((260, 260))
+            im.thumbnail((220, 220))
             ph = ImageTk.PhotoImage(im)
             state["photos"] = [ph]
             covervar.config(image=ph, text="")
@@ -1790,6 +2257,312 @@ def run_gui():
         statusvar.set("Library - %d games · %s (no HDD needed)"
                       % (len(items), fmt_size(_st)))
 
+    # ---------- Rename (pkg-viewer style) + Undo/return ----------
+    def _set_undo_enabled(on):
+        try:
+            state.get("undobtn").config(state="normal" if on else "disabled")
+        except Exception:
+            pass
+
+    def _apply_path_move(old, new):
+        for _lst in (state.get("all_items", []), state.get("items", [])):
+            for _it in _lst:
+                if os.path.normcase(_it.get("path") or "") == \
+                        os.path.normcase(old):
+                    _it["path"] = new
+        _chk = state.get("checked", set())
+        if old in _chk:
+            _chk.discard(old)
+            _chk.add(new)
+        _ord = state.get("pick_order", [])
+        for _i, _p in enumerate(_ord):
+            if os.path.normcase(_p) == os.path.normcase(old):
+                _ord[_i] = new
+
+    def _focused_item():
+        try:
+            sel = tree.selection()
+            if sel:
+                ix = _item_index(sel[0])
+                if ix is not None:
+                    return state["items"][ix]
+        except Exception:
+            pass
+        items = state.get("items", [])
+        return items[0] if items else None
+
+    def show_rename():
+        it = _focused_item()
+        if not it:
+            statusvar.set("Select a game first")
+            return
+        old_path = it.get("path") or ""
+        if not old_path or not os.path.exists(old_path):
+            statusvar.set("Original file not found")
+            return
+        base = build_clean_name_from_item(it)
+        if not base:
+            statusvar.set("Not enough info to build a name")
+            return
+        is_dir = os.path.isdir(old_path)
+        _r, ext = os.path.splitext(os.path.basename(old_path)) \
+            if not is_dir else ("", "")
+        dlg = tk.Toplevel(root)
+        dlg.title("Rename")
+        dlg.configure(bg=BG)
+        dlg.transient(root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        tk.Label(dlg, text="Old name:", bg=BG, fg=MUTED,
+                 font=FONT_SMALL, anchor="w").pack(fill="x", padx=14,
+                                                   pady=(12, 0))
+        tk.Label(dlg, text=os.path.basename(old_path), bg=BG, fg=TEXT,
+                 font=FONT, anchor="w", wraplength=420,
+                 justify="left").pack(fill="x", padx=14)
+        tk.Label(dlg, text="New name:", bg=BG, fg=MUTED,
+                 font=FONT_SMALL, anchor="w").pack(fill="x", padx=14,
+                                                   pady=(10, 0))
+        namevar = tk.StringVar(value=base + ext)
+        entry = tk.Entry(dlg, textvariable=namevar, bg=CARD2, fg=TEXT,
+                         font=FONT_MID, width=52, insertbackground=TEXT,
+                         relief="flat")
+        entry.pack(fill="x", padx=14, pady=(2, 4))
+        entry.focus_set()
+        entry.select_range(0, "end")
+        msgvar = tk.StringVar(value="")
+        tk.Label(dlg, textvariable=msgvar, bg=BG, fg="#e17b7b",
+                 font=FONT_SMALL, anchor="w").pack(fill="x", padx=14)
+
+        def _do_rename():
+            new_name = sanitize_filename_part(namevar.get(), limit=200)
+            if not new_name:
+                msgvar.set("Name is empty")
+                return
+            if not is_dir and "." not in new_name and ext:
+                new_name += ext
+            new_path = os.path.join(os.path.dirname(old_path), new_name)
+            if os.path.normcase(new_path) == os.path.normcase(old_path):
+                msgvar.set("Name unchanged")
+                return
+            if os.path.exists(new_path):
+                msgvar.set("A file with this name already exists")
+                return
+            try:
+                os.rename(old_path, new_path)
+            except Exception as ex:
+                msgvar.set(f"Error: {ex}")
+                return
+            _apply_path_move(old_path, new_path)
+            state.setdefault("undo_stack", []).append(
+                (old_path, new_path))
+            _set_undo_enabled(True)
+            refresh(new_path)
+            statusvar.set("Renamed to " + os.path.basename(new_path))
+            dlg.destroy()
+
+        btns = tk.Frame(dlg, bg=BG)
+        btns.pack(fill="x", padx=14, pady=(6, 14))
+        mkbtn(btns, text="Rename", style="Accent.TButton",
+              command=_do_rename).pack(side="left")
+        mkbtn(btns, text="Batch (picked)", style="Ghost.TButton",
+              command=lambda: (dlg.destroy(), show_batch())).pack(
+                  side="left", padx=(8, 0))
+        mkbtn(btns, text="Cancel", style="Ghost.TButton",
+              command=dlg.destroy).pack(side="right")
+        dlg.bind("<Return>", lambda _e: _do_rename())
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        _center_on_root(dlg)
+
+    def show_batch():
+        cands = checked_items()
+        if not cands:
+            try:
+                sel = tree.selection()
+                idxs = sorted(_ix for _ix in
+                              (_item_index(i) for i in sel)
+                              if _ix is not None)
+                cands = [state["items"][i] for i in idxs
+                         if 0 <= i < len(state["items"])]
+            except Exception:
+                cands = []
+        if not cands:
+            cands = list(state.get("items", []))
+        if not cands:
+            statusvar.set("Nothing to rename")
+            return
+        plan = []
+        for _it in cands:
+            _old = _it.get("path") or ""
+            _base = build_clean_name_from_item(_it)
+            if not _old or not _base or not os.path.exists(_old):
+                continue
+            _isd = os.path.isdir(_old)
+            _ext = "" if _isd else os.path.splitext(
+                os.path.basename(_old))[1]
+            _new = os.path.join(os.path.dirname(_old), _base + _ext)
+            if os.path.normcase(_old) == os.path.normcase(_new):
+                continue
+            if os.path.exists(_new):
+                continue
+            plan.append((_it, _old, _new))
+        if not plan:
+            statusvar.set("Nothing to rename (names already clean)")
+            return
+        dlg = tk.Toplevel(root)
+        dlg.title(f"Batch rename ({len(plan)} items)")
+        dlg.configure(bg=BG)
+        dlg.transient(root)
+        dlg.grab_set()
+        dlg.geometry("760x480")
+        _center_on_root(dlg, 760, 480)
+        dlg.minsize(620, 380)
+        btns = tk.Frame(dlg, bg=BG)
+        btns.pack(side="bottom", fill="x", padx=14, pady=(6, 14))
+        msgvar = tk.StringVar(value="Double-click a row to exclude it.")
+        tk.Label(dlg, textvariable=msgvar, bg=BG, fg=MUTED,
+                 font=FONT_SMALL, anchor="w").pack(side="bottom", fill="x",
+                                                   padx=14)
+        tv = ttk.Treeview(dlg, columns=("use", "old", "new"),
+                          show="headings", height=14)
+        tv.heading("use", text="\u2713")
+        tv.heading("old", text="current name")
+        tv.heading("new", text="new name")
+        tv.column("use", width=36, anchor="center")
+        tv.column("old", width=260)
+        tv.column("new", width=260)
+        sb = ttk.Scrollbar(dlg, orient="vertical", command=tv.yview)
+        tv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        tv.pack(side="top", fill="both", expand=True, padx=12, pady=(12, 6))
+        on = set(range(len(plan)))
+
+        def _fill():
+            for _iid in list(tv.get_children()):
+                tv.delete(_iid)
+            for _i, (_it, _o, _n) in enumerate(plan):
+                tv.insert("", "end", iid=str(_i),
+                          values=("\u2713" if _i in on else "",
+                                  os.path.basename(_o),
+                                  os.path.basename(_n)))
+
+        _fill()
+
+        def _toggle(_e=None):
+            sel = tv.selection()
+            if not sel:
+                return
+            try:
+                i = int(str(sel[0]))
+            except Exception:
+                return
+            if i in on:
+                on.discard(i)
+            else:
+                on.add(i)
+            _fill()
+
+        tv.bind("<Double-Button-1>", _toggle)
+
+        def _do():
+            sel = sorted(on)
+            if not sel:
+                msgvar.set("Nothing selected")
+                return
+            import datetime as _dt
+            lines = [f"# game-list batch rename "
+                     f"{_dt.datetime.now():%Y-%m-%d %H:%M:%S}"]
+            n = 0
+            for _i in sel:
+                _it, _o, _n = plan[_i]
+                try:
+                    os.rename(_o, _n)
+                except Exception as ex:
+                    msgvar.set(f"Error: {ex}")
+                    continue
+                _apply_path_move(_o, _n)
+                state.setdefault("undo_stack", []).append((_o, _n))
+                lines.append(f"{_o}\t{_n}")
+                n += 1
+            if n:
+                lp = default_batch_log()
+                try:
+                    with open(lp, "w", encoding="utf-8") as fh:
+                        fh.write("\n".join(lines) + "\n")
+                    state["last_batch_log"] = lp
+                except Exception:
+                    pass
+                _set_undo_enabled(True)
+                refresh()
+                statusvar.set(f"Batch: renamed {n} — log: "
+                              f"{os.path.basename(state['last_batch_log'])}")
+                dlg.destroy()
+            else:
+                msgvar.set("Nothing renamed")
+
+        mkbtn(btns, text="Rename selected", style="Accent.TButton",
+              command=_do).pack(side="left")
+        mkbtn(btns, text="Revert...", style="Ghost.TButton",
+              command=lambda: show_revert()).pack(side="left", padx=(8, 0))
+        mkbtn(btns, text="Close", style="Ghost.TButton",
+              command=dlg.destroy).pack(side="right")
+
+    def undo_last_rename():
+        st = state.get("undo_stack", [])
+        if not st:
+            statusvar.set("Nothing to undo")
+            return
+        old_path, new_path = st.pop()
+        if not os.path.exists(new_path):
+            statusvar.set("Undo failed: renamed file not found")
+            _set_undo_enabled(bool(st))
+            return
+        if os.path.exists(old_path):
+            statusvar.set("Undo failed: original name is taken")
+            st.append((old_path, new_path))
+            return
+        try:
+            os.rename(new_path, old_path)
+        except Exception as ex:
+            statusvar.set(f"Undo failed: {ex}")
+            st.append((old_path, new_path))
+            return
+        _apply_path_move(new_path, old_path)
+        _set_undo_enabled(bool(st))
+        refresh(old_path)
+        statusvar.set("Undone: back to " + os.path.basename(old_path))
+
+    def show_revert(log_path=None):
+        if not log_path:
+            _init = os.path.dirname(
+                state.get("last_batch_log") or "") or "."
+            log_path = filedialog.askopenfilename(
+                title="Select revert log", initialdir=_init,
+                filetypes=[("Revert log", "batch_rename_*.log"),
+                           ("Log files", "*.log"),
+                           ("All files", "*.*")])
+            if not log_path:
+                return
+        pairs = parse_revert_log(log_path)
+        if not pairs:
+            statusvar.set("Revert: no valid entries in "
+                          + os.path.basename(log_path))
+            return
+        rev, skip = apply_revert(
+            [p for p in pairs
+             if not os.path.exists(p[1]) and os.path.exists(p[0])])
+        for cur, rst in rev:
+            _apply_path_move(cur, rst)
+        refresh()
+        statusvar.set(f"Reverted {len(rev)}, skipped {len(skip)} "
+                      f"({os.path.basename(log_path)})")
+
+    try:
+        root.update_idletasks()
+        root.deiconify()
+        root.update()
+        _dark_titlebar(root)
+    except Exception:
+        pass
     root.mainloop()
 
 
