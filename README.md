@@ -1,8 +1,5 @@
 # Game List — PS3 / PS4 / PS5
 
-> # 🚧 Coming Soon 🚧
-> First release is on the way — stay tuned.
-
 ![screenshot](screenshot.png)
 
 **Game List** is for browsing your game archive: point it at a folder (or all drives at once) full of PS3 / PS4 / PS5 game files and see your whole collection at a glance — cover art, title, Title ID, format, version, size. Pick titles, reorder them, and export the list as a PDF to share or print.

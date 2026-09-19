@@ -452,8 +452,22 @@ def normalize_version(ver):
             return ""
 
 
-def build_clean_name_from_item(it):
-    """Title - TID - vVersion - Region (same as pkg-viewer)."""
+NAME_PARTS = (("title", "Title"), ("tid", "Title ID"),
+               ("ver", "Version"), ("region", "Region"))
+
+
+def build_clean_name_from_item(it, parts=None):
+    """Title - TID - vVersion - Region (same as pkg-viewer).
+
+    parts: optional {title, tid, ver, region} bools to pick components.
+    All on by default.
+    """
+    _pon = {"title": True, "tid": True, "ver": True, "region": True}
+    if parts:
+        try:
+            _pon.update(parts)
+        except Exception:
+            pass
     try:
         title = str(it.get("title") or "").strip()
         tid = str(it.get("title_id") or "").strip()
@@ -463,18 +477,18 @@ def build_clean_name_from_item(it):
         ver = normalize_version(ver)
         region = str(it.get("region") or "").strip()
         region = _REGION_SHORT.get(region, region)
-        parts = []
-        if title and title != "-":
-            parts.append(title)
-        if tid and tid != "-" and tid != title:
-            parts.append(tid)
-        if ver and ver != "-":
-            parts.append("v" + ver)
-        if region and region != "-":
-            parts.append(region)
-        if not parts:
+        out = []
+        if title and title != "-" and _pon.get("title"):
+            out.append(title)
+        if tid and tid != "-" and tid != title and _pon.get("tid"):
+            out.append(tid)
+        if ver and ver != "-" and _pon.get("ver"):
+            out.append("v" + ver)
+        if region and region != "-" and _pon.get("region"):
+            out.append(region)
+        if not out:
             return ""
-        return sanitize_filename_part(" - ".join(parts))
+        return sanitize_filename_part(" - ".join(out))
     except Exception:
         return ""
 
@@ -2327,6 +2341,29 @@ def run_gui():
                          font=FONT_MID, width=52, insertbackground=TEXT,
                          relief="flat")
         entry.pack(fill="x", padx=14, pady=(2, 4))
+        partframe = tk.Frame(dlg, bg=BG)
+        partframe.pack(fill="x", padx=14, pady=(2, 0))
+        tk.Label(partframe, text="Include:", bg=BG, fg=MUTED,
+                 font=FONT_SMALL).pack(side="left")
+        _pvars = {}
+
+        def _parts_now():
+            return {k: _pvars[k].get() for k, _ in NAME_PARTS}
+
+        def _refresh_name(*_a):
+            _b = build_clean_name_from_item(it, parts=_parts_now())
+            if _b:
+                namevar.set(_b + ext)
+            else:
+                msgvar.set("Tick at least one part")
+        for _k, _lbl in NAME_PARTS:
+            _v = tk.BooleanVar(value=True)
+            _pvars[_k] = _v
+            tk.Checkbutton(partframe, text=_lbl, variable=_v, bg=BG,
+                           fg=TEXT, selectcolor=CARD2, activebackground=BG,
+                           activeforeground=TEXT, font=FONT_SMALL,
+                           command=_refresh_name).pack(side="left",
+                                                       padx=(8, 0))
         entry.focus_set()
         entry.select_range(0, "end")
         msgvar = tk.StringVar(value="")
@@ -2391,20 +2428,25 @@ def run_gui():
             statusvar.set("Nothing to rename")
             return
         plan = []
-        for _it in cands:
-            _old = _it.get("path") or ""
-            _base = build_clean_name_from_item(_it)
-            if not _old or not _base or not os.path.exists(_old):
-                continue
-            _isd = os.path.isdir(_old)
-            _ext = "" if _isd else os.path.splitext(
-                os.path.basename(_old))[1]
-            _new = os.path.join(os.path.dirname(_old), _base + _ext)
-            if os.path.normcase(_old) == os.path.normcase(_new):
-                continue
-            if os.path.exists(_new):
-                continue
-            plan.append((_it, _old, _new))
+
+        def _build_plan(inc):
+            del plan[:]
+            for _it in cands:
+                _old = _it.get("path") or ""
+                _base = build_clean_name_from_item(_it, parts=inc)
+                if not _old or not _base or not os.path.exists(_old):
+                    continue
+                _isd = os.path.isdir(_old)
+                _ext = "" if _isd else os.path.splitext(
+                    os.path.basename(_old))[1]
+                _new = os.path.join(os.path.dirname(_old), _base + _ext)
+                if os.path.normcase(_old) == os.path.normcase(_new):
+                    continue
+                if os.path.exists(_new):
+                    continue
+                plan.append((_it, _old, _new))
+
+        _build_plan({k: True for k, _ in NAME_PARTS})
         if not plan:
             statusvar.set("Nothing to rename (names already clean)")
             return
@@ -2422,6 +2464,19 @@ def run_gui():
         tk.Label(dlg, textvariable=msgvar, bg=BG, fg=MUTED,
                  font=FONT_SMALL, anchor="w").pack(side="bottom", fill="x",
                                                    padx=14)
+        partframe = tk.Frame(dlg, bg=BG)
+        partframe.pack(side="top", fill="x", padx=12, pady=(12, 0))
+        tk.Label(partframe, text="Include:", bg=BG, fg=MUTED,
+                 font=FONT_SMALL).pack(side="left")
+        _pvars = {}
+        for _k, _lbl in NAME_PARTS:
+            _v = tk.BooleanVar(value=True)
+            _pvars[_k] = _v
+            tk.Checkbutton(partframe, text=_lbl, variable=_v, bg=BG,
+                           fg=TEXT, selectcolor=CARD2, activebackground=BG,
+                           activeforeground=TEXT, font=FONT_SMALL,
+                           command=lambda: _on_parts()).pack(side="left",
+                                                             padx=(8, 0))
         tv = ttk.Treeview(dlg, columns=("use", "old", "new"),
                           show="headings", height=14)
         tv.heading("use", text="\u2713")
@@ -2435,6 +2490,18 @@ def run_gui():
         sb.pack(side="right", fill="y")
         tv.pack(side="top", fill="both", expand=True, padx=12, pady=(12, 6))
         on = set(range(len(plan)))
+
+        def _on_parts():
+            _build_plan({k: _pvars[k].get() for k, _ in NAME_PARTS})
+            on.clear()
+            on.update(range(len(plan)))
+            try:
+                dlg.title(f"Batch rename ({len(plan)} items)")
+            except Exception:
+                pass
+            if not plan:
+                msgvar.set("Nothing to rename with these parts")
+            _fill()
 
         def _fill():
             for _iid in list(tv.get_children()):
