@@ -631,6 +631,30 @@ def export_pdf(items, dest, shop_name=None, theme="light"):
     return dest
 
 
+def format_txt(items):
+    """Plain-text list of games: one line per game + total line."""
+    lines = []
+    for i, it in enumerate(items, 1):
+        fa = " [FA]" if it.get("fa") else ""
+        lines.append(
+            "%d. %s | %s | v%s | %s | %s%s"
+            % (i, it.get("title", "-"), it.get("title_id", "-"),
+               it.get("version", "-"), it.get("fmt", "?"),
+               it.get("size_str", "-"), fa))
+    _tot = sum((it.get("size", 0) or 0) for it in items)
+    lines.append("Total: %d game%s · %s"
+                 % (len(items), "" if len(items) == 1 else "s",
+                    fmt_size(_tot)))
+    return "\n".join(lines) + "\n"
+
+
+def export_txt(items, dest):
+    """Write format_txt() to dest (UTF-8)."""
+    with open(dest, "w", encoding="utf-8") as fh:
+        fh.write(format_txt(items))
+    return dest
+
+
 # ---------------- GUI ----------------
 def _local_logo(size=(40, 40)):
     """Load local assets/logo.png if present (gitignored, never committed)."""
@@ -738,6 +762,10 @@ def run_gui():
     ttk.Label(header, text="PDF:", style="Muted.TLabel").pack(side="left")
     ttk.Button(header, text="Export PDF", style="Ghost.TButton",
                command=lambda: export()).pack(side="left", padx=(6, 0))
+    ttk.Button(header, text="TXT", style="Ghost.TButton",
+               command=lambda: export_txt_ui()).pack(side="left", padx=(6, 0))
+    ttk.Button(header, text="Copy", style="Ghost.TButton",
+               command=lambda: copy_txt_ui()).pack(side="left", padx=(6, 0))
     themevar = tk.StringVar(value="dark")
     themebox = ttk.Combobox(header, textvariable=themevar, state="readonly",
                             width=7, values=["dark", "light"])
@@ -1684,6 +1712,41 @@ def run_gui():
         except Exception as e:
             statusvar.set(f"PDF failed: {e}")
 
+    def export_txt_ui():
+        items, tag = sel_or_all()
+        if not items:
+            statusvar.set("Nothing to export - open a folder first")
+            return
+        dest = filedialog.asksaveasfilename(
+            title="Export TXT list", defaultextension=".txt",
+            initialfile="game-list.txt",
+            filetypes=[("Text", "*.txt"), ("all", "*.*")])
+        if not dest:
+            return
+        try:
+            export_txt(items, dest)
+            extra = " (%s)" % tag if tag else ""
+            statusvar.set("Saved %s - %d games%s"
+                          % (os.path.basename(dest), len(items), extra))
+        except Exception as e:
+            statusvar.set(f"TXT failed: {e}")
+
+    def copy_txt_ui():
+        items, tag = sel_or_all()
+        if not items:
+            statusvar.set("Nothing to copy - open a folder first")
+            return
+        try:
+            txt = format_txt(items)
+            root.clipboard_clear()
+            root.clipboard_append(txt)
+            root.update_idletasks()
+            extra = " (%s)" % tag if tag else ""
+            statusvar.set("Copied %d games%s - paste anywhere (Ctrl+V)"
+                          % (len(items), extra))
+        except Exception as e:
+            statusvar.set(f"Copy failed: {e}")
+
     def save_lib():
         items = state["all_items"]
         if not items:
@@ -1781,7 +1844,7 @@ if __name__ == "__main__":
                     depth = max(1, min(4, int(a.split("=", 1)[1])))
                 except Exception:
                     pass
-            elif a.endswith(".pdf"):
+            elif a.endswith(".pdf") or a.endswith(".txt"):
                 out = a
         def _console_filter(lst):
             if consoles:
@@ -1826,7 +1889,11 @@ if __name__ == "__main__":
         for e in errors[:10]:
             print("  SKIP:", e[:160])
         if out and items:
-            export_pdf(items, out, theme=theme)
-            print("PDF:", out, os.path.getsize(out), "bytes", f"[{theme}]")
+            if out.lower().endswith(".txt"):
+                export_txt(items, out)
+                print("TXT:", out, os.path.getsize(out), "bytes")
+            else:
+                export_pdf(items, out, theme=theme)
+                print("PDF:", out, os.path.getsize(out), "bytes", f"[{theme}]")
     else:
         run_gui()
