@@ -1870,6 +1870,37 @@ def run_gui():
             return
         refresh(key)
 
+    def _passes_filters(it):
+        """True if it matches the current filter row (ignores pick-exempt)."""
+        want = {f for f, v in state.get("fmtbtns", {}).items()
+                if v.get()} if state.get("fmtbtns") else set(FMTS)
+        if it.get("fmt", "?") not in want:
+            return False
+        _fav = state.get("farsivar")
+        if _fav is not None and _fav.get() and not it.get("fa"):
+            return False
+        _p3 = state.get("ps3var")
+        _p4 = state.get("ps4var")
+        _p5 = state.get("ps5var")
+        if _p3 is not None and _p4 is not None and _p5 is not None and not (
+                _p3.get() and _p4.get() and _p5.get()):
+            if not ((_p3.get() and console_of(it) == "ps3")
+                    or (_p4.get() and console_of(it) == "ps4")
+                    or (_p5.get() and console_of(it) == "ps5")):
+                return False
+        _sv = state.get("searchvar")
+        if _sv is not None:
+            _q = _sv.get().strip().lower()
+            if _q == (state.get("_search_hint") or "").lower():
+                _q = ""
+            if _q and _q not in (it.get("title") or "").lower() \
+                    and _q not in (it.get("title_id") or "").lower():
+                return False
+        _dlcv = state.get("dlcvar")
+        if _dlcv is not None and _dlcv.get() and is_extra(it):
+            return False
+        return True
+
     def toggle_all():
         items = state["items"]
         if not items:
@@ -1877,7 +1908,7 @@ def run_gui():
         _push_hist()
         _chk = state.setdefault("checked", set())
         _ord = state.setdefault("pick_order", [])
-        vis = [it.get("path") for it in items]
+        vis = [it.get("path") for it in items if _passes_filters(it)]
         if all(k in _chk for k in vis):
             for k in vis:
                 _chk.discard(k)
@@ -1893,7 +1924,7 @@ def run_gui():
         refresh()
 
     def select_all():
-        items = state.get("items", [])
+        items = [it for it in state.get("items", []) if _passes_filters(it)]
         if not items:
             return
         _push_hist()
