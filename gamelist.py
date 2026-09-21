@@ -1193,18 +1193,6 @@ def run_gui():
                    activeforeground="#e17b7b", font=FONT_SMALL,
                    command=lambda: refresh()).pack(side="left", padx=(8, 0))
     state["hideupdvar"] = _updv
-    ttk.Separator(header, orient="vertical").pack(side="left", fill="y",
-                                                  padx=(10, 6), pady=2)
-    ttk.Label(header, text="Drive:", style="Muted.TLabel").pack(side="left")
-    drivevar = tk.StringVar(value="All")
-    drivebox = ttk.Combobox(header, textvariable=drivevar, state="readonly",
-                            width=8, values=["All"])
-    drivebox.pack(side="left", padx=(6, 0))
-    def _on_drive(_e):
-        refresh()
-    drivebox.bind("<<ComboboxSelected>>", _on_drive)
-    state["drivevar"] = drivevar
-    state["drivebox"] = drivebox
     pathrow = ttk.Frame(root, padding=(16, 0, 16, 2))
     pathrow.pack(fill="x")
     pathvar = tk.StringVar(value="Browse a folder (or Drives...), then press Scan")
@@ -1263,22 +1251,19 @@ def run_gui():
     state["searchvar"] = searchvar
     state["_search_hint"] = _SEARCH_HINT
 
-    # stat cards: BASE / UPDATE / DLC / TOTAL over the whole library
-    statsrow = ttk.Frame(root, padding=(16, 6, 16, 2))
-    statsrow.pack(fill="x")
-    state["stat_vars"] = {}
-    for _key, _cap, _col in (("game", "BASE", "#8fd694"),
-                             ("patch", "UPDATE", "#91c8f6"),
-                             ("dlc", "DLC", "#e8a34c"),
-                             ("total", "TOTAL", ACCENT)):
-        _card = tk.Frame(statsrow, bg=CARD2, padx=14, pady=6)
-        _card.pack(side="left", padx=(0, 10))
-        tk.Label(_card, text=_cap, bg=CARD2, fg=MUTED,
-                 font=FONT_SMALL).pack(anchor="w")
-        _sv = tk.StringVar(value="0")
-        tk.Label(_card, textvariable=_sv, bg=CARD2, fg=_col,
-                 font=("Segoe UI", 16, "bold")).pack(anchor="w")
-        state["stat_vars"][_key] = _sv
+    # drive bar: checkbox per scanned drive (multi-select, no re-scan).
+    # Empty until the first scan fills it via rebuild_drives().
+    driverow = ttk.Frame(root, padding=(16, 4, 16, 2))
+    driverow.pack(fill="x")
+    tk.Label(driverow, text="Drives:", bg=BG, fg=MUTED,
+             font=FONT_SMALL).pack(side="left")
+    driveframe = tk.Frame(driverow, bg=BG)
+    driveframe.pack(side="left", fill="x", expand=True)
+    state["driveframe"] = driveframe
+    state["drivevars"] = {}
+    state["_drive_hint"] = tk.Label(driveframe, text="scan first",
+                                    bg=BG, fg=MUTED, font=FONT_SMALL)
+    state["_drive_hint"].pack(side="left", padx=(8, 0))
 
     body = ttk.Frame(root, padding=(16, 4))
     body.pack(fill="both", expand=True)
@@ -1405,6 +1390,17 @@ def run_gui():
     mkbtn(bottombar, text="About", style="Ghost.TButton", bg=CARD,
                command=lambda: show_about()).pack(
                    side="right", padx=(0, 8), pady=4)
+    # slim library stats (own style, one line, no layout shift).
+    # Packed right-to-left so they read BASE UPD DLC TOT left-to-right.
+    state["stat_labels"] = {}
+    for _key, _cap, _col in (("total", "TOT", TEXT),
+                             ("dlc", "DLC", "#e8a34c"),
+                             ("patch", "UPD", "#91c8f6"),
+                             ("game", "BASE", "#8fd694")):
+        _sl = tk.Label(bottombar, text="%s 0" % _cap, bg=CARD, fg=_col,
+                       font=FONT_SMALL)
+        _sl.pack(side="right", padx=(10, 0), pady=4)
+        state["stat_labels"][_key] = (_sl, _cap)
     # footer priority: dock it before the expanding body so Check
     # updates / About never get pushed out of the window
     try:
@@ -1752,23 +1748,21 @@ def run_gui():
             _before = len(items)
             items = [it for it in items if not is_patch(it)]
             _upd_hidden = _before - len(items)
-        _drv = state.get("drivevar")
-        if _drv is not None and _drv.get() not in ("", "All"):
-            items = [it for it in items if drive_of(it) == _drv.get()]
-        # stat cards reflect the whole scanned library
-        _svars = state.get("stat_vars") or {}
+        _drvs = state.get("drivevars") or {}
+        _on = {d for d, v in _drvs.items()
+               if v.get()} if _drvs else None
+        if _on is not None:
+            items = [it for it in items if drive_of(it) in _on]
+        # slim library stats over the whole scanned library
         try:
-            _n_game = sum(1 for it in all_items if ptype_of(it) == "game")
-            _n_patch = sum(1 for it in all_items if ptype_of(it) == "patch")
-            _n_dlc = sum(1 for it in all_items if ptype_of(it) == "dlc")
-            if "game" in _svars:
-                _svars["game"].set(str(_n_game))
-            if "patch" in _svars:
-                _svars["patch"].set(str(_n_patch))
-            if "dlc" in _svars:
-                _svars["dlc"].set(str(_n_dlc))
-            if "total" in _svars:
-                _svars["total"].set(str(len(all_items)))
+            _counts = {"game": 0, "patch": 0, "dlc": 0}
+            for it in all_items:
+                _p = ptype_of(it)
+                if _p in _counts:
+                    _counts[_p] += 1
+            _counts["total"] = len(all_items)
+            for _key, (_sl, _cap) in (state.get("stat_labels") or {}).items():
+                _sl.config(text="%s %d" % (_cap, _counts.get(_key, 0)))
         except Exception:
             pass
         key_fn = SORTS.get(state.get("sort", "size"), SORTS["size"])[1]
@@ -2026,24 +2020,40 @@ def run_gui():
         _updv = state.get("hideupdvar")
         if _updv is not None and _updv.get() and is_patch(it):
             return False
-        _drv = state.get("drivevar")
-        if _drv is not None and _drv.get() not in ("", "All") \
-                and drive_of(it) != _drv.get():
+        _drv = state.get("drivevars") or {}
+        _on = {d for d, v in _drv.items() if v.get()} if _drv else None
+        if _on is not None and drive_of(it) not in _on:
             return False
         return True
 
     def rebuild_drives():
-        """Refill the Drive combobox from the scanned library."""
+        """Refill the drive checkbox bar from the scanned library."""
         try:
-            _box = state.get("drivebox")
-            _drv = state.get("drivevar")
-            if _box is None or _drv is None:
+            _frame = state.get("driveframe")
+            if _frame is None:
                 return
+            for _w in list(_frame.winfo_children()):
+                try:
+                    _w.destroy()
+                except Exception:
+                    pass
+            _dvars = {}
             _drvs = sorted({drive_of(it)
                             for it in state.get("all_items", [])})
-            _box["values"] = ["All"] + _drvs
-            if _drv.get() not in (["All"] + _drvs):
-                _drv.set("All")
+            if not _drvs:
+                _hint = tk.Label(_frame, text="scan first", bg=BG, fg=MUTED,
+                                 font=FONT_SMALL)
+                _hint.pack(side="left", padx=(8, 0))
+                state["_drive_hint"] = _hint
+            for _d in _drvs:
+                _v = tk.BooleanVar(value=True)
+                tk.Checkbutton(_frame, text=_d, variable=_v, bg=BG, fg=TEXT,
+                               selectcolor=CARD2, activebackground=BG,
+                               activeforeground=TEXT, font=FONT_SMALL,
+                               command=lambda: refresh()).pack(side="left",
+                                                               padx=(8, 0))
+                _dvars[_d] = _v
+            state["drivevars"] = _dvars
         except Exception:
             pass
 
