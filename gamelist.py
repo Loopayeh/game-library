@@ -95,8 +95,36 @@ def norm_ptype(t):
 
 
 def is_extra(it):
-    """True for DLC / update packages (hidden by the Hide DLC tick)."""
+    """True for DLC / update packages (hidden by the Hide DLC/updates ticks)."""
     return (it.get("ptype") or "") in ("dlc", "patch")
+
+
+def is_dlc(it):
+    """True for DLC packages (hidden by the Hide DLC tick)."""
+    return (it.get("ptype") or "") == "dlc"
+
+
+def is_patch(it):
+    """True for update/patch packages (hidden by the Hide updates tick)."""
+    return (it.get("ptype") or "") == "patch"
+
+
+def drive_of(it):
+    """Drive tag of an item, e.g. 'G:' ('' for relative/unknown paths)."""
+    try:
+        return os.path.splitdrive(it.get("path") or "")[0].upper() or "?"
+    except Exception:
+        return "?"
+
+
+# TYPE badge: same idea as the PKG-manager pills (green base, gold DLC).
+PTYPE_LABEL = {"game": "BASE", "patch": "UPDATE", "dlc": "DLC"}
+PTYPE_COLORS = {"game": "#8fd694", "patch": "#91c8f6", "dlc": "#e8a34c"}
+
+
+def ptype_of(it):
+    p = (it.get("ptype") or "").lower()
+    return p if p in PTYPE_LABEL else "?"
 
 
 def fmt_tag(it):
@@ -990,9 +1018,9 @@ def run_gui():
                 state["icon_photo"] = _iph
         except Exception:
             pass
-    root.geometry("1060x700")
+    root.geometry("1240x700")
     root.configure(bg=BG)
-    root.minsize(900, 600)
+    root.minsize(1040, 600)
 
     style = ttk.Style(root)
     try:
@@ -1159,6 +1187,24 @@ def run_gui():
                    activeforeground="#e17b7b", font=FONT_SMALL,
                    command=lambda: refresh()).pack(side="left", padx=(8, 0))
     state["dlcvar"] = _dlcv
+    _updv = tk.BooleanVar(value=False)
+    tk.Checkbutton(header, text="Hide updates", variable=_updv, bg=BG,
+                   fg="#e17b7b", selectcolor=CARD2, activebackground=BG,
+                   activeforeground="#e17b7b", font=FONT_SMALL,
+                   command=lambda: refresh()).pack(side="left", padx=(8, 0))
+    state["hideupdvar"] = _updv
+    ttk.Separator(header, orient="vertical").pack(side="left", fill="y",
+                                                  padx=(10, 6), pady=2)
+    ttk.Label(header, text="Drive:", style="Muted.TLabel").pack(side="left")
+    drivevar = tk.StringVar(value="All")
+    drivebox = ttk.Combobox(header, textvariable=drivevar, state="readonly",
+                            width=8, values=["All"])
+    drivebox.pack(side="left", padx=(6, 0))
+    def _on_drive(_e):
+        refresh()
+    drivebox.bind("<<ComboboxSelected>>", _on_drive)
+    state["drivevar"] = drivevar
+    state["drivebox"] = drivebox
     pathrow = ttk.Frame(root, padding=(16, 0, 16, 2))
     pathrow.pack(fill="x")
     pathvar = tk.StringVar(value="Browse a folder (or Drives...), then press Scan")
@@ -1216,6 +1262,23 @@ def run_gui():
     searchbox.bind("<KeyRelease>", _on_search_key)
     state["searchvar"] = searchvar
     state["_search_hint"] = _SEARCH_HINT
+
+    # stat cards: BASE / UPDATE / DLC / TOTAL over the whole library
+    statsrow = ttk.Frame(root, padding=(16, 6, 16, 2))
+    statsrow.pack(fill="x")
+    state["stat_vars"] = {}
+    for _key, _cap, _col in (("game", "BASE", "#8fd694"),
+                             ("patch", "UPDATE", "#91c8f6"),
+                             ("dlc", "DLC", "#e8a34c"),
+                             ("total", "TOTAL", ACCENT)):
+        _card = tk.Frame(statsrow, bg=CARD2, padx=14, pady=6)
+        _card.pack(side="left", padx=(0, 10))
+        tk.Label(_card, text=_cap, bg=CARD2, fg=MUTED,
+                 font=FONT_SMALL).pack(anchor="w")
+        _sv = tk.StringVar(value="0")
+        tk.Label(_card, textvariable=_sv, bg=CARD2, fg=_col,
+                 font=("Segoe UI", 16, "bold")).pack(anchor="w")
+        state["stat_vars"][_key] = _sv
 
     body = ttk.Frame(root, padding=(16, 4))
     body.pack(fill="both", expand=True)
@@ -1280,18 +1343,24 @@ def run_gui():
     right.grid(row=0, column=1, sticky="nsew")
     right.rowconfigure(0, weight=1)
     right.columnconfigure(0, weight=1)
-    tree = ttk.Treeview(right, columns=("pick", "titleid", "fmt", "version",
-                                    "size"),
+    tree = ttk.Treeview(right, columns=("pick", "ptype", "titleid", "fmt",
+                                        "version", "size", "modified",
+                                        "file"),
                         show="tree headings", selectmode="extended")
     tree.heading("#0", text="Title", anchor="w")
     tree.heading("pick", text="\u2713", anchor="center",
                  command=lambda: toggle_all())
+    tree.heading("ptype", text="Type", anchor="center")
     tree.heading("titleid", text="Title ID", anchor="w")
     tree.heading("fmt", text="Format", anchor="center")
     tree.heading("version", text="Version", anchor="center")
     tree.heading("size", text="Size", anchor="center")
-    tree.column("#0", width=340, minwidth=220, stretch=True)
+    tree.heading("modified", text="Modified", anchor="center")
+    tree.heading("file", text="File", anchor="w")
+    tree.column("#0", width=300, minwidth=200, stretch=True)
     tree.column("pick", width=34, minwidth=34, anchor="center",
+                stretch=False)
+    tree.column("ptype", width=80, minwidth=70, anchor="center",
                 stretch=False)
     tree.column("titleid", width=110, minwidth=100, anchor="w",
                 stretch=False)
@@ -1299,11 +1368,20 @@ def run_gui():
                 stretch=False)
     tree.column("version", width=90, minwidth=80, anchor="center",
                 stretch=False)
-    tree.column("size", width=120, minwidth=110, anchor="center",
+    tree.column("size", width=110, minwidth=100, anchor="center",
+                stretch=False)
+    tree.column("modified", width=130, minwidth=120, anchor="center",
+                stretch=False)
+    tree.column("file", width=220, minwidth=140, anchor="w",
                 stretch=False)
     for _tag, _col in FMT_COLORS.items():
         try:
             tree.tag_configure(_tag, foreground=_col)
+        except Exception:
+            pass
+    for _pt, _col in PTYPE_COLORS.items():
+        try:
+            tree.tag_configure("ptype-" + _pt, foreground=_col)
         except Exception:
             pass
     try:
@@ -1663,11 +1741,36 @@ def run_gui():
                          if _q in (it.get("title") or "").lower()
                          or _q in (it.get("title_id") or "").lower()]
         _dlc_hidden = 0
+        _upd_hidden = 0
         _dlcv = state.get("dlcvar")
         if _dlcv is not None and _dlcv.get():
             _before = len(items)
-            items = [it for it in items if not is_extra(it)]
+            items = [it for it in items if not is_dlc(it)]
             _dlc_hidden = _before - len(items)
+        _updv = state.get("hideupdvar")
+        if _updv is not None and _updv.get():
+            _before = len(items)
+            items = [it for it in items if not is_patch(it)]
+            _upd_hidden = _before - len(items)
+        _drv = state.get("drivevar")
+        if _drv is not None and _drv.get() not in ("", "All"):
+            items = [it for it in items if drive_of(it) == _drv.get()]
+        # stat cards reflect the whole scanned library
+        _svars = state.get("stat_vars") or {}
+        try:
+            _n_game = sum(1 for it in all_items if ptype_of(it) == "game")
+            _n_patch = sum(1 for it in all_items if ptype_of(it) == "patch")
+            _n_dlc = sum(1 for it in all_items if ptype_of(it) == "dlc")
+            if "game" in _svars:
+                _svars["game"].set(str(_n_game))
+            if "patch" in _svars:
+                _svars["patch"].set(str(_n_patch))
+            if "dlc" in _svars:
+                _svars["dlc"].set(str(_n_dlc))
+            if "total" in _svars:
+                _svars["total"].set(str(len(all_items)))
+        except Exception:
+            pass
         key_fn = SORTS.get(state.get("sort", "size"), SORTS["size"])[1]
         _pos = {p: i for i, p in enumerate(state.get("pick_order", []))}
         picked.sort(key=lambda it: _pos.get(it.get("path"), 10 ** 9))
@@ -1689,15 +1792,30 @@ def run_gui():
                 _sepr = tree.insert("", "end",
                             text="-- %d picked \u00b7 %s --"
                             % (len(picked), fmt_size(_pst)),
-                            values=("", "all games below", "", "", ""),
+                            values=("", "", "all games below", "", "", "",
+                                     "", ""),
                             tags=("sep",))
                 state["_sep"] = _sepr
             _is_pick = it.get("path") in _chk
             _mark = "\u2611" if _is_pick else "\u2610"
+            _pt = ptype_of(it)
+            try:
+                _mt = it.get("mtime") or it.get("ctime") or 0
+                import datetime as _dtm
+                _mod = (_dtm.datetime.fromtimestamp(_mt)
+                        .strftime("%Y-%m-%d %H:%M") if _mt else "-")
+            except Exception:
+                _mod = "-"
+            try:
+                _fn = os.path.basename((it.get("path") or "").rstrip("/\\"))
+                _fn = (_fn[:42] + "...") if len(_fn) > 45 else _fn
+            except Exception:
+                _fn = "-"
             _rid = tree.insert("", "end", text=it["title"][:80],
-                        values=(_mark, it["title_id"], it.get("fmt", ""),
-                                it["version"], it["size_str"]),
-                        tags=(fmt_tag(it),))
+                        values=(_mark, PTYPE_LABEL.get(_pt, "?"),
+                                it["title_id"], it.get("fmt", ""),
+                                it["version"], it["size_str"], _mod, _fn),
+                        tags=(fmt_tag(it), "ptype-" + _pt))
             _rowmap[_rid] = _i
             _rowrev[_i] = _rid
         state["_rowmap"] = _rowmap
@@ -1717,8 +1835,13 @@ def run_gui():
         _n = len(items)
         _cnt = "%d game%s · %s" % (_n, "" if _n == 1 else "s",
                                    fmt_size(_tot))
-        if _dlc_hidden:
-            _cnt += " (%d DLC hidden)" % _dlc_hidden
+        if _dlc_hidden or _upd_hidden:
+            _hid = []
+            if _dlc_hidden:
+                _hid.append("%d DLC" % _dlc_hidden)
+            if _upd_hidden:
+                _hid.append("%d updates" % _upd_hidden)
+            _cnt += " (%s hidden)" % ", ".join(_hid)
         countvar.set(_cnt)
         selvar.set("")
         if items:
@@ -1768,6 +1891,7 @@ def run_gui():
                 state["checked"] = set()
                 state["pick_order"] = []
                 state["hist"] = []
+                rebuild_drives()
                 refresh()
                 dt = _time.time() - t0
                 base = f"OK - {len(items)} games in {dt:.0f}s"
@@ -1897,9 +2021,31 @@ def run_gui():
                     and _q not in (it.get("title_id") or "").lower():
                 return False
         _dlcv = state.get("dlcvar")
-        if _dlcv is not None and _dlcv.get() and is_extra(it):
+        if _dlcv is not None and _dlcv.get() and is_dlc(it):
+            return False
+        _updv = state.get("hideupdvar")
+        if _updv is not None and _updv.get() and is_patch(it):
+            return False
+        _drv = state.get("drivevar")
+        if _drv is not None and _drv.get() not in ("", "All") \
+                and drive_of(it) != _drv.get():
             return False
         return True
+
+    def rebuild_drives():
+        """Refill the Drive combobox from the scanned library."""
+        try:
+            _box = state.get("drivebox")
+            _drv = state.get("drivevar")
+            if _box is None or _drv is None:
+                return
+            _drvs = sorted({drive_of(it)
+                            for it in state.get("all_items", [])})
+            _box["values"] = ["All"] + _drvs
+            if _drv.get() not in (["All"] + _drvs):
+                _drv.set("All")
+        except Exception:
+            pass
 
     def toggle_all():
         items = state["items"]
@@ -2682,6 +2828,7 @@ if __name__ == "__main__":
         consoles = None
         search_q = ""
         hide_dlc = False
+        hide_updates = False
         theme = "light"
         farsi_only = False
         lib = None
@@ -2702,6 +2849,8 @@ if __name__ == "__main__":
                 farsi_only = True
             elif a == "--hide-dlc":
                 hide_dlc = True
+            elif a == "--hide-updates":
+                hide_updates = True
             elif a == "--fresh":
                 fresh = True
             elif a.startswith("--console="):
@@ -2721,7 +2870,9 @@ if __name__ == "__main__":
             if consoles:
                 lst = [it for it in lst if console_of(it) in consoles]
             if hide_dlc:
-                lst = [it for it in lst if not is_extra(it)]
+                lst = [it for it in lst if not is_dlc(it)]
+            if hide_updates:
+                lst = [it for it in lst if not is_patch(it)]
             if search_q:
                 lst = [it for it in lst
                        if search_q in (it.get("title") or "").lower()
