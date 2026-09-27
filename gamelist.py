@@ -1734,6 +1734,11 @@ def run_gui():
         _ab.transient(root)
         _ab.grab_set()
         _ab.resizable(False, False)
+        try:
+            _ab.lift()
+            _ab.focus_force()
+        except Exception:
+            pass
         _logo = None
         try:
             from PIL import Image as _Img, ImageTk as _ImgTk
@@ -1812,6 +1817,12 @@ def run_gui():
             _aw, _ah = _ab.winfo_width(), _ab.winfo_height()
             _ab.geometry("+%d+%d" % (_rx + (_rw - _aw) // 2,
                                      _ry + (_rh - _ah) // 2))
+        except Exception:
+            pass
+        # stay on top of the just-opened main window (first-run case)
+        try:
+            _ab.lift()
+            _ab.after(100, _ab.lift)
         except Exception:
             pass
 
@@ -3313,6 +3324,26 @@ def run_gui():
         root.deiconify()
         root.update()
         _dark_titlebar(root)
+    except Exception:
+        pass
+
+    def _first_run_about():
+        # First launch: pop the About (support links) on top, once.
+        try:
+            import pathlib as _pl
+            _flag = (_pl.Path(os.path.expandvars("%APPDATA%"))
+                     / "Loopayeh" / "GameList" / "about_shown")
+            if not _flag.exists():
+                show_about()
+                try:
+                    _flag.parent.mkdir(parents=True, exist_ok=True)
+                    _flag.write_text("1", encoding="utf-8")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    try:
+        root.after(400, _first_run_about)
     except Exception:
         pass
     root.mainloop()
