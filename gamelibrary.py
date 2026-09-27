@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Game List — scan a folder of PS3/PS4/PS5 games, show a table, export customer PDF.
+"""Game Library — scan a folder of PS3/PS4/PS5 games, show a table, export customer PDF.
 
 Parse engine is imported from pkg-viewer (no copy): D:/Hermes/projects/pkg-viewer/pkgviewer.py
 """
@@ -35,12 +35,12 @@ FA_WORD = "farsi"
 SHOP_NAME = "Loopayeh"
 
 APP_VERSION = "v1.0.0"  # bump on every release — the updater compares this
-UPDATE_REPO = "Loopayeh/game-list"
+UPDATE_REPO = "Loopayeh/game-library"
 SUPPORT_ADDR = "0x839a30D52Ef7D2b53e818b9931efd7FE6F472e50"  # USDT (BEP-20)
 SUPPORT_URL = ("https://link.trustwallet.com/send?coin=20000714&address="
                "0x839a30D52Ef7D2b53e818b9931efd7FE6F472e50"
                "&token_id=0x55d398326f99059fF775485246999027B3197955")
-UPDATE_EXE = "GameList.exe"
+UPDATE_EXE = "GameLibrary.exe"
 
 
 def is_farsi(path):
@@ -171,12 +171,12 @@ def cover_bytes_of(r, limit=8_000_000):
     return b""
 
 
-# Cache: single JSON file next to the game-list repo.
+# Cache: single JSON file next to the game-library repo.
 # Key = abspath + size + mtime. Everything scan needs lives here:
 # parsed title/id/region/version + cover path on disk. Cover PNGs are
 # written once to the cache dir, so a re-scan never re-reads the image.
 _CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          ".gamelist_cache")
+                          ".gamelibrary_cache")
 _CACHE_FILE = os.path.join(_CACHE_DIR, "cache.json")
 _CACHE_LOCK = _th.Lock()
 
@@ -650,7 +650,7 @@ def _organize_fmt_dir(fmt):
     return ""
 
 
-def organize_by_game(items, dest_root, folder_name="Game List",
+def organize_by_game(items, dest_root, folder_name="Game Library",
                      progress=None):
     """Move scanned games into dest_root/<folder_name>/ folders.
 
@@ -844,12 +844,12 @@ def apply_revert(pairs, only_existing=True):
     return reverted, skipped
 
 
-LIB_EXT = ".gamelist"
+LIB_EXT = ".gamelibrary"
 
 
 def save_library(items, dest):
     import base64
-    data = {"app": "game-list", "v": 1, "items": []}
+    data = {"app": "game-library", "v": 1, "items": []}
     for it in items:
         d = {k: v for k, v in it.items() if k != "cover"}
         cv = it.get("cover") or b""
@@ -945,7 +945,7 @@ def export_pdf(items, dest, shop_name=None, theme="light"):
     total_style.textColor = title_fg
     total_style.alignment = 2
 
-    tmp = tempfile.mkdtemp(prefix="gamelist_")
+    tmp = tempfile.mkdtemp(prefix="gamelibrary_")
     tmp_files = []
 
     def thumb_png(png_bytes, box=(96, 96)):
@@ -1054,9 +1054,9 @@ def export_pdf(items, dest, shop_name=None, theme="light"):
     foot.alignment = 1
     story.append(Spacer(1, 6))
     story.append(Paragraph(
-        'Made with Game List · <a '
-        'href="https://github.com/Loopayeh/game-list" color="#91c8f6">'
-        'github.com/Loopayeh/game-list</a>', foot))
+        'Made with Game Library · <a '
+        'href="https://github.com/Loopayeh/game-library" color="#91c8f6">'
+        'github.com/Loopayeh/game-library</a>', foot))
     doc.build(story, onFirstPage=_bg, onLaterPages=_bg)
     for p in tmp_files:
         try:
@@ -1264,7 +1264,7 @@ def run_gui():
         root.withdraw()  # no white flash; show after layout (pkg-viewer)
     except Exception:
         pass
-    root.title("Game List %s  •  PS3 / PS4 / PS5  •  by Loopayeh" % APP_VERSION)
+    root.title("Game Library %s  •  PS3 / PS4 / PS5  •  by Loopayeh" % APP_VERSION)
     try:
         import sys as _sys
         _here = os.path.dirname(os.path.abspath(__file__))
@@ -1729,7 +1729,7 @@ def run_gui():
     def show_about():
         import webbrowser as _wb
         _ab = tk.Toplevel(root)
-        _ab.title("About Game List")
+        _ab.title("About Game Library")
         _ab.configure(bg=CARD)
         _ab.transient(root)
         _ab.grab_set()
@@ -1769,7 +1769,7 @@ def run_gui():
         if _logo is not None:
             tk.Label(_ab, image=_logo, bg=CARD).pack(padx=36, pady=(20, 0))
             _ab._logo_ref = _logo
-        tk.Label(_ab, text="Game List %s" % APP_VERSION,
+        tk.Label(_ab, text="Game Library %s" % APP_VERSION,
                  bg=CARD, fg=TEXT, font=FONT).pack(padx=36, pady=(12, 0))
         tk.Label(_ab, text="by Loopayeh",
                  bg=CARD, fg=MUTED, font=FONT_SMALL).pack(pady=(2, 0))
@@ -2710,7 +2710,7 @@ def run_gui():
             return
         dest = filedialog.asksaveasfilename(
             title="Export customer PDF", defaultextension=".pdf",
-            initialfile="game-list.pdf",
+            initialfile="game-library.pdf",
             filetypes=[("PDF", "*.pdf"), ("all", "*.*")])
         if not dest:
             return
@@ -2734,7 +2734,7 @@ def run_gui():
             return
         dest = filedialog.asksaveasfilename(
             title="Export TXT list", defaultextension=".txt",
-            initialfile="game-list.txt",
+            initialfile="game-library.txt",
             filetypes=[("Text", "*.txt"), ("all", "*.*")])
         if not dest:
             return
@@ -3070,7 +3070,7 @@ def run_gui():
                 msgvar.set("Nothing selected")
                 return
             import datetime as _dt
-            lines = [f"# game-list batch rename "
+            lines = [f"# game-library batch rename "
                      f"{_dt.datetime.now():%Y-%m-%d %H:%M:%S}"]
             n = 0
             for _i in sel:
@@ -3108,10 +3108,10 @@ def run_gui():
               command=dlg.destroy).pack(side="right")
 
     def organize_ui():
-        """Move scanned games into 'Game List/<Game>/' subfolders.
+        """Move scanned games into 'Game Library/<Game>/' subfolders.
 
-        Single-folder scan -> Game List is created inside that folder.
-        All-drives scan -> one Game List per drive (files stay on
+        Single-folder scan -> Game Library is created inside that folder.
+        All-drives scan -> one Game Library per drive (files stay on
         their own drive, never copied across drives).
         """
         # candidates: highlighted selection first (explicit choice),
@@ -3156,11 +3156,11 @@ def run_gui():
             _groups = {}
             for _it in _its:
                 _groups.setdefault(_organize_group_key(_it), []).append(_it)
-            _preview.append("%s -> Game List/ (%d games, %d folders)"
+            _preview.append("%s -> Game Library/ (%d games, %d folders)"
                             % (_rt, len(_its), len(_groups)))
         if not _mb.askyesno(
                 "Organize to folders",
-                "Move these into 'Game List/<Game>/' subfolders?\n\n"
+                "Move these into 'Game Library/<Game>/' subfolders?\n\n"
                 + "\n".join(_preview[:10])
                 + ("\n..." if len(_preview) > 10 else "")
                 + "\n\nGames are grouped by Title ID under "
@@ -3212,7 +3212,7 @@ def run_gui():
                     import datetime as _dt2
                     _lp = default_organize_log()
                     with open(_lp, "w", encoding="utf-8") as _fh:
-                        _fh.write(f"# game-list organize "
+                        _fh.write(f"# game-library organize "
                                   f"{_dt2.datetime.now():%Y-%m-%d %H:%M:%S}\n")
                         for _o, _n in _moved_all:
                             _fh.write(f"{_o}\t{_n}\n")
@@ -3257,7 +3257,7 @@ def run_gui():
              and os.path.lexists(_long_path(p[0]))])
         for cur, rst in rev:
             _apply_path_move(cur, rst)
-        # best-effort: remove emptied 'Game List' subfolders
+        # best-effort: remove emptied 'Game Library' subfolders
         _emptied = sorted({os.path.dirname(cur) for cur, _ in rev},
                           key=len, reverse=True)
         for _d in _emptied:
@@ -3332,7 +3332,7 @@ def run_gui():
         try:
             import pathlib as _pl
             _flag = (_pl.Path(os.path.expandvars("%APPDATA%"))
-                     / "Loopayeh" / "GameList" / "about_shown")
+                     / "Loopayeh" / "GameLibrary" / "about_shown")
             if not _flag.exists():
                 show_about()
                 try:
