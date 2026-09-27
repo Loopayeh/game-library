@@ -41,3 +41,10 @@ GameList.exe --scan . --lib=my-games.gamelist --hide-dlc shop-list.pdf
 ```
 
 Write `Farsi` anywhere in a game's file/folder name and it gets an `FA subtitle` badge + its own filter.
+
+## Support
+
+<a href="https://coffeebede.com/loopayeh" target="_blank" rel="noopener"><img src="https://coffeebede.com/banner.svg?u=loopayeh" width="468" height="100" alt="برام یه قهوه بخر" /></a>
+
+[☕ برام یه قهوه بخر — coffeebede.com/loopayeh](https://coffeebede.com/loopayeh)
+*(🇮🇷 برای ایران — حمایت تومانی)*
