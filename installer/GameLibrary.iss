@@ -1,6 +1,6 @@
 ; Game Library installer script (Inno Setup 6)
 #define MyAppName "Game Library"
-#define MyAppVersion "v1.0.4"
+#define MyAppVersion "v1.0.5"
 #define MyAppPublisher "Loopayeh"
 #define MyAppExeName "GameLibrary.exe"
 
@@ -12,7 +12,7 @@ AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\Loopayeh\Game Library
 DefaultGroupName=Game Library
 OutputDir=..\dist
-OutputBaseFilename=GameLibrary-Setup-v1.0.4
+OutputBaseFilename=GameLibrary-Setup-v1.0.5
 Compression=lzma2/max
 SolidCompression=yes
 PrivilegesRequired=admin
