@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Game Library — scan a folder of PS3/PS4/PS5 games, show a table, export customer PDF.
 
-Parse engine is imported from pkg-viewer (no copy): D:/Hermes/projects/pkg-viewer/pkgviewer.py
+Parse engine is imported from pkg-viewer (no copy): D:/OpenCode/pkg-viewer/pkgviewer.py
+(same copy the frozen exe bundles, so source runs behave identically).
 """
 import concurrent.futures as _fut
 import hashlib as _hl
@@ -13,8 +14,7 @@ import tempfile
 import threading as _th
 import time as _time
 
-sys.path.insert(0, os.path.join("D:", os.sep, "Hermes", "projects",
-                                  "pkg-viewer"))
+sys.path.insert(0, os.path.join("D:", os.sep, "OpenCode", "pkg-viewer"))
 from pkgviewer import (parse_pkg, read_entry_bytes, fmt_size,  # noqa: E402
                        _ps3_folder_base)
 
@@ -34,7 +34,7 @@ FA_WORD = "farsi"
 
 SHOP_NAME = "Loopayeh"
 
-APP_VERSION = "v1.0.0"  # bump on every release — the updater compares this
+APP_VERSION = "v1.0.5"  # bump on every release — the updater compares this
 UPDATE_REPO = "Loopayeh/game-library"
 SUPPORT_ADDR = "0x839a30D52Ef7D2b53e818b9931efd7FE6F472e50"  # USDT (BEP-20)
 SUPPORT_URL = ("https://link.trustwallet.com/send?coin=20000714&address="
@@ -73,13 +73,40 @@ def console_of(it):
     pl = (it.get("platform") or "").lower()
     if "ps3" in pl:
         return "ps3"
-    if "ps4" in pl or "cnt" in pl:
+    if "ps5" in pl:
+        return "ps5"
+    if "ps4" in pl:
         return "ps4"
     tid = (it.get("title_id") or "").upper()
     if tid.startswith("CUSA"):
         return "ps4"
     if tid.startswith(("NP", "BL", "BC")):
         return "ps3"
+    if tid.startswith("PPSA"):
+        return "ps5"
+    # header gave no ID (e.g. scene-renamed rips): fall back to filename.
+    # NOTE: a bare 'cnt' platform is ambiguous (both PS4 retail and some
+    # PS5 rips use a CNT container), so filename wins over it.
+    try:
+        _fn = os.path.basename(it.get("path") or "").upper()
+    except Exception:
+        _fn = ""
+    if "PPSA" in _fn:
+        return "ps5"
+    if "CUSA" in _fn:
+        return "ps4"
+    if "cnt" in pl:
+        return "ps4"
+    return "ps5"
+    # header gave no ID (e.g. scene-renamed rips): fall back to filename
+    try:
+        _fn = os.path.basename(it.get("path") or "").upper()
+    except Exception:
+        _fn = ""
+    if "PPSA" in _fn:
+        return "ps5"
+    if "CUSA" in _fn:
+        return "ps4"
     return "ps5"
 
 
@@ -91,6 +118,34 @@ def norm_ptype(t):
         return "dlc"
     if "patch" in tl or "update" in tl or "(gp)" in tl:
         return "patch"
+    return "game"
+
+
+def resolve_ptype(raw_type, path):
+    """Final game/dlc/patch decision for one file. Never raises.
+
+    The PKG header Type wins whenever it says something explicit
+    (e.g. 'Application (APP)' = base game). Only when the header is
+    missing/unknown ('', '-') do filename hints (dlc/unlocker) and a
+    parent folder literally named 'DLC' get a vote — scene DLC dumps
+    (Hitman elusive packs, MK1 characters, DUPLEX unlockers) ship
+    with blank headers, while base games always carry 'Application'.
+    """
+    p = norm_ptype(raw_type)
+    if p != "game" or (raw_type or "").strip() not in ("", "-"):
+        return p
+    try:
+        _fn = os.path.basename(path or "").lower()
+    except Exception:
+        _fn = ""
+    if "dlc" in _fn or "unlocker" in _fn or "addcont" in _fn:
+        return "dlc"
+    try:
+        _parts = os.path.dirname(os.path.abspath(path)).split(os.sep)
+    except Exception:
+        _parts = []
+    if any(x.strip().lower() == "dlc" for x in _parts):
+        return "dlc"
     return "game"
 
 
@@ -214,6 +269,58 @@ def _cache_key(path):
         return f"{os.path.abspath(path)}|unknown"
 
 
+def _dump_fallback_item(path):
+    """Item for unparseable image dumps (raw exfat/ffpfsc: no PKG
+    container, so the header parser fails). Returns dict or None.
+    Never raises. Identity comes from the filename: title = basename,
+    title ID = CUSA/PPSA (or PS3 serial) pattern, console follows the
+    ID. Dumps are base content unless named/located like DLC.
+    """
+    import re as _re
+    try:
+        if not path or os.path.isdir(path):
+            return None
+        _fmt = fmt_of_path(path)
+        if _fmt not in ("exfat", "ffpfsc", "ffpkg"):
+            return None
+        _bn = os.path.basename(path.rstrip("/\\"))
+        _stem = _re.sub(r"\.(exfat|ffpfsc|ffpkg)$", "", _bn,
+                        flags=_re.I)
+        _m = _re.search(
+            r"\b((?:CUSA|PPSA)\d{5}|(?:NP|BL|BC)[A-Z]{2}\d{4,5})\b",
+            _stem.upper())
+        _tid = _m.group(1) if _m else "-"
+        _title = _stem
+        if _tid != "-" and _title.upper().endswith(_tid):
+            _title = _title[: -len(_tid)].strip(" -_.")
+        _cons = console_of(
+            {"platform": "", "title_id": _tid, "path": path}).upper()
+        try:
+            _st = os.stat(path)
+            _sz, _ct, _mt = _st.st_size, _st.st_ctime, _st.st_mtime
+        except OSError:
+            _sz, _ct, _mt = 0, 0.0, 0.0
+        import datetime as _dt
+        _added = _dt.datetime.fromtimestamp(_ct).strftime(
+            "%Y-%m-%d") if _ct else "-"
+        return {"path": path,
+                "title": _title or _stem or _bn,
+                "title_id": _tid,
+                "region": "-",
+                "version": "-",
+                "size": _sz,
+                "size_str": fmt_size(_sz),
+                "platform": _cons,
+                "ctime": _ct, "mtime": _mt, "added": _added,
+                "fmt": _fmt, "fa": is_farsi(path),
+                "sig": "",
+                "ptype_raw": "",
+                "ptype": resolve_ptype("", path),
+                "cover": b""}
+    except Exception:
+        return None
+
+
 def summarize(path, cache=None, save_cover=True):
     """Parse one game path -> dict for the list. Never raises.
 
@@ -228,6 +335,16 @@ def summarize(path, cache=None, save_cover=True):
         d["path"] = path
         # backfill fields added after this entry was cached
         d["fmt"] = fmt_of_path(path)
+        if "ptype_raw" not in hit:
+            # legacy cache: re-read the (cheap, header-only) Type field
+            # so the current DLC rules apply; never fail the hit
+            try:
+                _r2 = parse_pkg(path)
+                _rd2 = dict(_r2.get("rows", [])) if isinstance(_r2, dict) else {}
+                d["ptype_raw"] = (_rd2.get("Type", "") or "").strip()
+            except Exception:
+                d["ptype_raw"] = ""
+        d["ptype"] = resolve_ptype(d.get("ptype_raw", ""), path)
         if not d.get("sig"):
             try:
                 d["sig"] = pkg_signature(path)
@@ -260,13 +377,17 @@ def summarize(path, cache=None, save_cover=True):
     try:
         r = parse_pkg(path)
     except Exception as e:
-        return {"path": path, "error": str(e)}
+        r = {"ok": False, "error": str(e)}
     if not isinstance(r, dict) or not r.get("ok"):
+        _fb = _dump_fallback_item(path)
+        if _fb is not None:
+            return _fb
         err = r.get("error", "?") if isinstance(r, dict) else "parse failed"
         return {"path": path, "error": err}
     rd = dict(r.get("rows", []))
     version = (rd.get("Content Ver") or rd.get("Version")
                or rd.get("Master Ver") or "-")
+    _ptype_raw = (rd.get("Type", "") or "").strip()
     cover = cover_bytes_of(r)
     try:
         _st = os.stat(path)
@@ -286,7 +407,8 @@ def summarize(path, cache=None, save_cover=True):
            "ctime": _ctime, "mtime": _mtime, "added": _added,
            "fmt": fmt_of_path(path), "fa": is_farsi(path),
            "sig": pkg_signature(path),
-           "ptype": norm_ptype(rd.get("Type", "")),
+           "ptype_raw": _ptype_raw,
+           "ptype": resolve_ptype(_ptype_raw, path),
            "cover": cover}
     if cache is not None and save_cover:
         try:
@@ -539,10 +661,31 @@ def build_clean_name_from_item(it, parts=None):
         return ""
 
 
-def default_batch_log():
+def _app_dir():
+    """Folder the app lives in (exe dir when frozen, else script dir).
+
+    All logs go here — never the current working directory, so running
+    from another folder (or a shortcut with a different Start-in) can
+    not scatter or 'lose' logs.
+    """
+    try:
+        import sys as _sys
+        if getattr(_sys, "frozen", False):
+            return os.path.dirname(os.path.abspath(_sys.executable))
+    except Exception:
+        pass
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _log_path(prefix):
     import datetime as _dt
-    return os.path.abspath(
-        f"batch_rename_{_dt.datetime.now():%Y%m%d_%H%M%S}.log")
+    return os.path.join(
+        _app_dir(),
+        f"{prefix}_{_dt.datetime.now():%Y%m%d_%H%M%S}.log")
+
+
+def default_batch_log():
+    return _log_path("batch_rename")
 
 
 def _organize_group_key(it):
@@ -568,6 +711,10 @@ def _organize_folder_name(group_items):
     base = base or group_items[0]
     title = str(base.get("title") or "").strip()
     tid = str(base.get("title_id") or "").strip()
+    # unparseable headers fall back to the filename as title, extension
+    # included — never let a file extension leak into a folder name
+    import re as _re
+    title = _re.sub(r"\.(pkg|exfat|ffpfsc|ffpkg)$", "", title, flags=_re.I)
     if tid and tid != "-" and tid != title:
         name = f"{title} - {tid}"
     else:
@@ -637,9 +784,142 @@ def pkg_signature(path):
         return ""
 
 
-SIG_LABEL = {"official": "Official", "fpkg": "FPKG"}
+SIG_LABEL = {"official": "Official PKG", "fpkg": "FPKG"}
+IMAGE_KIND = "Images"
 
 IMAGE_FMTS = ("exfat", "ffpfsc", "ffpkg", "folder")
+
+
+def is_official_pkg(it):
+    """True for retail-signed (official) packages. Never raises.
+
+    Official pkgs keep their original content-ID filenames: the PS4
+    only accepts a split set (_0.._N) when every part shares one stem,
+    so these files are NEVER renamed (and wrong names get repaired).
+    Proven by header signature; split parts resolve via their _0
+    sibling; anything already placed under 'Official PKG/' counts too.
+    """
+    try:
+        if isinstance(it, dict):
+            _s = it.get("sig")
+            if _s == "official":
+                return True
+            if _s:
+                return False
+            _p = it.get("path") or ""
+        else:
+            _p = it
+        if not _p or os.path.isdir(_p):
+            return False
+        try:
+            _parts = os.path.dirname(
+                os.path.abspath(_p)).split(os.sep)
+            if any(x.strip().lower() == SIG_LABEL["official"].lower()
+                   for x in _parts):
+                return True
+        except Exception:
+            pass
+        return pkg_signature(_p) == "official"
+    except Exception:
+        return False
+
+
+def official_rename_repairs(dirs):
+    """Find provable official _0 renames under *dirs*.
+
+    Returns (pairs, notes): pairs = [(old, new)] safe to rename,
+    notes = human-readable lines for everything left alone.
+    A split set is broken when stem _1.. exist but _0 is missing and a
+    pretty-named .pkg in the same folder carries the same content ID
+    (read from its own PKG header, retail signature verified) with a
+    matching role: base stem <-> game header, -A..-V.. stem <-> patch
+    header. Anything unprovable is reported, never touched.
+    """
+    import re as _re
+    pairs, notes = [], []
+    _seen_dirs = set()
+    for _d in dirs or []:
+        try:
+            _ad = os.path.abspath(_d)
+        except Exception:
+            continue
+        if not _ad or _ad in _seen_dirs:
+            continue
+        _seen_dirs.add(_ad)
+        if not os.path.isdir(_ad):
+            continue
+        try:
+            _files = [f for f in os.listdir(_ad)
+                      if f.lower().endswith(".pkg")]
+        except OSError:
+            continue
+        _stems, _singles = {}, []
+        for _fn in _files:
+            _m = _re.match(r"^(.*)_(\d+)\.pkg$", _fn, _re.I)
+            if _m:
+                try:
+                    _stems.setdefault(_m.group(1), []).append(
+                        int(_m.group(2)))
+                except Exception:
+                    pass
+            elif not _re.search(r"-A\d+-V\d+", _fn, _re.I):
+                # full-descriptor singles (updates, -DP deltas) already
+                # carry original names — only pretty names are suspects
+                _singles.append(_fn)
+        _missing = {s: sorted(ns) for s, ns in _stems.items()
+                    if 0 not in ns}
+        if not _missing or not _singles:
+            continue
+        for _fn in sorted(_singles):
+            _p = os.path.join(_ad, _fn)
+            try:
+                _r = parse_pkg(_p)
+                _rows = dict(_r.get("rows", [])) \
+                    if isinstance(_r, dict) else {}
+                _cid = ((_rows.get("Content ID", "") or "").strip())
+                _tid = ((_rows.get("Title ID", "") or "").strip())
+                _role = norm_ptype(_rows.get("Type", ""))
+                _sig = pkg_signature(_p)
+            except Exception:
+                notes.append("%s: unreadable, left alone" % _fn)
+                continue
+            if _sig != "official" or not _cid or not _tid:
+                continue
+            _cands = []
+            for _stem in _missing:
+                if _tid not in _stem or not _stem.startswith(_cid):
+                    continue
+                _want_patch = bool(_re.search(r"-A\d+-V\d+$", _stem,
+                                              _re.I))
+                if (_role == "patch") != _want_patch:
+                    continue
+                _cands.append(_stem)
+            if len(_cands) != 1:
+                if not _cands and _role == "game":
+                    # lone full-chunk base _0 (its set was never
+                    # downloaded): retail always names the first/only
+                    # chunk <content-id>_0.pkg, proven by header + size
+                    try:
+                        _sz = os.path.getsize(_p)
+                    except OSError:
+                        _sz = -1
+                    if _sz == 4294967296:
+                        _new = os.path.join(_ad, _cid + "_0.pkg")
+                        if not os.path.lexists(_new):
+                            pairs.append((_p, _new))
+                            continue
+                notes.append(
+                    "%s: %s, left alone"
+                    % (_fn, "no matching set" if not _cands
+                       else "ambiguous (%d sets)" % len(_cands)))
+                continue
+            _new = os.path.join(_ad, _cands[0] + "_0.pkg")
+            if os.path.lexists(_new):
+                notes.append("%s: target exists, left alone" % _fn)
+                continue
+            pairs.append((_p, _new))
+            del _missing[_cands[0]]
+    return pairs, notes
 
 
 def _organize_fmt_dir(fmt):
@@ -654,11 +934,10 @@ def organize_by_game(items, dest_root, folder_name="Game Library",
                      progress=None):
     """Move scanned games into dest_root/<folder_name>/ folders.
 
-    Top level is by kind: Official/ FPKG/ Images/ — the game folder
-    lives inside its kind:
-      Official/<Game>/Base|Updates|DLC/
-      FPKG/<Game>/Base|Updates|DLC/
-      Images/<Game>/<FMT>/[DLC/]
+    Layout (mirrors the I: drive standard), console first:
+      PS4|PS5/FPKG/ flat (base+update together), DLC -> FPKG/DLC/<Game>/
+      PS4|PS5/Images/ flat, DLC -> Images/DLC/<Game>/
+      PS4|PS5/Official PKG/<Game>/ (base+update together), DLC -> <Game>/DLC/
     Groups base + DLC + updates by title ID (fallback: title).
     Handles Windows long paths (\\\\?\\) and nested sources (a DLC
     folder inside its base folder rides along with the parent).
@@ -724,35 +1003,59 @@ def organize_by_game(items, dest_root, folder_name="Game Library",
         key = _organize_group_key(it)
         _parts = [base_root]
         _img = _organize_fmt_dir(it.get("fmt"))
+        _is_dlc = (it.get("ptype") or "") == "dlc"
+        _cons = console_of(it).upper()  # PS3 / PS4 / PS5
+        # game folder name, unique per (kind, group)
+        _want = group_dir.get(key, "Unknown Game")
+        def _unique_gname(_kind_tuple):
+            _gk = (_kind_tuple, key)
+            if _gk in used_kind:
+                return used_kind[_gk]
+            _gname, _i = _want, 2
+            _taken = {_nm.lower() for (_kk, _kkey), _nm
+                      in used_kind.items() if _kk == _kind_tuple}
+            while _gname.lower() in _taken:
+                _gname = f"{_want} ({_i})"
+                _i += 1
+            used_kind[_gk] = _gname
+            return _gname
         if _img:
-            # dump images: Images/<FMT>/ (+ DLC/ only for DLC) —
-            # no per-game folder, files sit directly under the format
-            _parts += ["Images", _img]
-            if (it.get("ptype") or "") == "dlc":
-                _parts.append("DLC")
-            target_dir = os.path.join(*_parts)
+            # PSx/Images/: base files flat, DLC -> Images/DLC/<Game>/
+            if _is_dlc:
+                _gname = _unique_gname((_cons, IMAGE_KIND))
+                target_dir = os.path.join(base_root, _cons,
+                                          IMAGE_KIND, "DLC", _gname)
+            else:
+                target_dir = os.path.join(base_root, _cons,
+                                          IMAGE_KIND)
         else:
             _sig = it.get("sig") or (pkg_signature(old)
                                      if os.path.isfile(_long_path(old)) else "")
             if _sig:
                 it["sig"] = _sig
-            _kind = (SIG_LABEL.get(_sig, _sig),) if _sig else ()
-            _tail = [_organize_type_dir(it.get("ptype"))]
-            # game folder name, unique per (kind, group)
-            _want = group_dir.get(key, "Unknown Game")
-            _gk = (_kind, key)
-            if _gk in used_kind:
-                _gname = used_kind[_gk]
+            if _sig == "official":
+                # PSx/Official PKG/<Game>/ (base+update together),
+                # DLC -> <Game>/DLC/
+                _kind = (SIG_LABEL.get("official"),)
+                _gname = _unique_gname((_cons,) + _kind)
+                if _is_dlc:
+                    target_dir = os.path.join(base_root, _cons,
+                                              _kind[0], _gname, "DLC")
+                else:
+                    target_dir = os.path.join(base_root, _cons,
+                                              _kind[0], _gname)
             else:
-                _gname, _i = _want, 2
-                _taken = {_nm.lower() for (_kk, _kkey), _nm
-                          in used_kind.items() if _kk == _kind}
-                while _gname.lower() in _taken:
-                    _gname = f"{_want} ({_i})"
-                    _i += 1
-                used_kind[_gk] = _gname
-            _parts += list(_kind) + [_gname] + _tail
-            target_dir = os.path.join(*_parts)
+                # PSx/FPKG/: base+update flat, DLC -> FPKG/DLC/<Game>/
+                if _sig and _sig != "fpkg":
+                    it["sig"] = "fpkg"
+                _kind = (SIG_LABEL.get("fpkg"),)
+                _gname = _unique_gname((_cons,) + _kind)
+                if _is_dlc:
+                    target_dir = os.path.join(base_root, _cons,
+                                              _kind[0], "DLC", _gname)
+                else:
+                    target_dir = os.path.join(base_root, _cons,
+                                              _kind[0])
         try:
             os.makedirs(_long_path(target_dir), exist_ok=True)
         except Exception as e:
@@ -792,9 +1095,7 @@ def organize_by_game(items, dest_root, folder_name="Game Library",
 
 
 def default_organize_log():
-    import datetime as _dt
-    return os.path.abspath(
-        f"organize_{_dt.datetime.now():%Y%m%d_%H%M%S}.log")
+    return _log_path("organize")
 
 
 def parse_revert_log(path):
@@ -1294,9 +1595,17 @@ def run_gui():
                 state["icon_photo"] = _iph
         except Exception:
             pass
-    root.geometry("1240x700")
+    root.geometry("1360x720")
     root.configure(bg=BG)
-    root.minsize(1040, 600)
+    root.minsize(1216, 816)
+    # hard lock: never let the window (or a restore) go below minimum
+    def _lock_min(_e=None):
+        try:
+            if root.winfo_width() < 1216 or root.winfo_height() < 816:
+                root.geometry("1216x816")
+        except Exception:
+            pass
+    root.bind("<Configure>", lambda _e: _lock_min(), add="+")
 
     style = ttk.Style(root)
     try:
@@ -1477,6 +1786,10 @@ def run_gui():
 
     searchframe = ttk.Frame(pathrow)
     searchframe.pack(side="right")
+    mkbtn(searchframe, text="Select all", style="Ghost.TButton",
+          command=lambda: select_all()).pack(side="left", padx=(0, 6))
+    mkbtn(searchframe, text="Deselect", style="Ghost.TButton",
+          command=lambda: deselect_all()).pack(side="left", padx=(0, 12))
     ttk.Label(searchframe, text="Search:", style="Muted.TLabel").pack(
         side="left")
     searchvar = tk.StringVar(value="")
@@ -1548,56 +1861,72 @@ def run_gui():
 
     left = ttk.Frame(body, style="Card.TFrame", padding=18)
     left.grid(row=0, column=0, sticky="ns", padx=(0, 14))
-    covervar = tk.Label(left, bg=CARD, fg=MUTED, text="No selection",
-                        font=FONT, justify="center")
-    covervar.pack()
+    # fixed cover box: image/no-cover text swap must NOT resize the column
+    _coverbox = tk.Frame(left, bg=CARD, width=260, height=200)
+    _coverbox.pack()
+    _coverbox.pack_propagate(False)
+    covervar = tk.Label(_coverbox, bg=CARD, fg=MUTED, text="No selection",
+                        font=FONT, justify="center", wraplength=240)
+    covervar.pack(expand=True)
     titlevar = tk.StringVar(value="—")
     tk.Label(left, textvariable=titlevar, bg=CARD, fg=TEXT,
              font=("Segoe UI", 12, "bold"), wraplength=260,
-             justify="left").pack(pady=(8, 0), anchor="w")
+             justify="left", height=2, anchor="nw").pack(pady=(8, 0),
+                                                        anchor="w", fill="x")
     countvar = tk.StringVar(value="")
-    tk.Label(left, textvariable=countvar, bg=CARD, fg=MUTED,
-             font=FONT_SMALL).pack(anchor="w")
+    _countlbl = tk.Label(left, textvariable=countvar, bg=CARD, fg=MUTED,
+                         font=FONT_SMALL, wraplength=260, justify="left",
+                         height=1, anchor="w")
     selvar = tk.StringVar(value="")
-    tk.Label(left, textvariable=selvar, bg=CARD, fg=ACCENT,
-             font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(6, 0))
+    _sellbl = tk.Label(left, textvariable=selvar, bg=CARD, fg=ACCENT,
+                       font=("Segoe UI", 10, "bold"),
+                       wraplength=260, justify="left", height=1, anchor="w")
     pickvar = tk.StringVar(value="")
-    tk.Label(left, textvariable=pickvar, bg=CARD, fg="#9efd88",
-             font=("Segoe UI", 10, "bold")).pack(anchor="w")
-    # action buttons: 2-column grid so all stay visible (no overflow)
+    _picklbl = tk.Label(left, textvariable=pickvar, bg=CARD, fg="#9efd88",
+                        font=("Segoe UI", 10, "bold"),
+                        wraplength=260, justify="left", height=1, anchor="w")
+    # action buttons FIRST (right under title) so they never get
+    # pushed below the fold; status lines go underneath.
+    # grouped with muted headers so each action's place is obvious.
     btnframe = tk.Frame(left, bg=CARD)
     btnframe.pack(anchor="w", pady=(10, 0), fill="x")
-    btnframe.columnconfigure(0, weight=1)
-    btnframe.columnconfigure(1, weight=1)
-    mkbtn(btnframe, text="Open folder", style="Ghost.TButton", bg=CARD,
-          command=lambda: open_folder()).grid(row=0, column=0,
-                                              padx=(0, 4), pady=(0, 6),
-                                              sticky="ew")
-    mkbtn(btnframe, text="Select all", style="Ghost.TButton", bg=CARD,
-          command=lambda: select_all()).grid(row=0, column=1,
-                                             pady=(0, 6), sticky="ew")
-    renamebtn = mkbtn(btnframe, text="Rename", style="Ghost.TButton",
-                      bg=CARD, command=lambda: show_rename())
-    renamebtn.grid(row=1, column=0, padx=(0, 4), pady=(0, 6), sticky="ew")
-    batchbtn = mkbtn(btnframe, text="Batch", style="Ghost.TButton",
-                     bg=CARD, command=lambda: show_batch())
-    batchbtn.grid(row=1, column=1, pady=(0, 6), sticky="ew")
-    revertbtn = mkbtn(btnframe, text="Revert...", style="Ghost.TButton",
-                      bg=CARD, command=lambda: show_revert())
-    revertbtn.grid(row=2, column=0, padx=(0, 4), sticky="ew")
-    undobtn = mkbtn(btnframe, text="Undo", style="Ghost.TButton",
-                    bg=CARD, command=lambda: undo_last_rename())
-    undobtn.grid(row=2, column=1, sticky="ew")
-    mkbtn(btnframe, text="Organize", style="Accent.TButton",
-          bg=CARD, command=lambda: organize_ui()).grid(
-              row=3, column=0, padx=(0, 4), pady=(6, 0), sticky="ew")
-    mkbtn(btnframe, text="Revert org", style="Ghost.TButton",
-          bg=CARD, command=lambda: revert_organize_ui()).grid(
-              row=3, column=1, pady=(6, 0), sticky="ew")
+
+    def _btngroup(title, buttons, first=False):
+        if not first:
+            sep = tk.Frame(btnframe, bg=CARD2, height=1)
+            sep.pack(fill="x", pady=(4, 2))
+        tk.Label(btnframe, text=title, bg=CARD, fg=MUTED,
+                 font=FONT_SMALL).pack(anchor="w", pady=(0, 2))
+        grid = tk.Frame(btnframe, bg=CARD)
+        grid.pack(fill="x")
+        grid.columnconfigure(0, weight=1)
+        grid.columnconfigure(1, weight=1)
+        for i, (txt, style, cmd) in enumerate(buttons):
+            b = mkbtn(grid, text=txt, style=style, bg=CARD, command=cmd)
+            b.grid(row=i // 2, column=i % 2,
+                   padx=(0, 4) if i % 2 == 0 else (0, 0),
+                   pady=(0, 2), sticky="ew")
+            yield b
+
+    _renbtns = list(_btngroup("Rename", [
+        ("Rename", "Ghost.TButton", lambda: show_rename()),
+        ("Batch", "Ghost.TButton", lambda: show_batch()),
+        ("Fix official", "Ghost.TButton", lambda: fix_official_ui()),
+        ("Revert...", "Ghost.TButton", lambda: show_revert()),
+        ("Undo", "Ghost.TButton", lambda: undo_last_rename()),
+    ], first=True))
+    renamebtn, batchbtn, fixbtn, revertbtn, undobtn = _renbtns
+    _orgbtns = list(_btngroup("Folders", [
+        ("Organize", "Accent.TButton", lambda: organize_ui()),
+        ("Revert org", "Ghost.TButton", lambda: revert_organize_ui()),
+    ]))
     try:
         undobtn.config(state="disabled")
     except Exception:
         pass
+    _countlbl.pack(anchor="w", pady=(10, 0))
+    _sellbl.pack(anchor="w", pady=(6, 0))
+    _picklbl.pack(anchor="w")
     state["renamebtn"] = renamebtn
     state["undobtn"] = undobtn
     state["undo_stack"] = []
@@ -1640,7 +1969,7 @@ def run_gui():
     tree.column("modified", width=130, minwidth=120, anchor="center",
                 stretch=False)
     tree.column("file", width=220, minwidth=140, anchor="w",
-                stretch=False)
+                stretch=True)
     for _tag, _col in FMT_COLORS.items():
         try:
             tree.tag_configure(_tag, foreground=_col)
@@ -1655,19 +1984,24 @@ def run_gui():
         tree.tag_configure("sep", foreground="#6b7280")
         tree.tag_configure("flash", background="#4f8ef7",
                            foreground="#171717")
-        tree.tag_configure("picked-row", foreground="#ffd75e")
+        tree.tag_configure("picked-row", background="#2c3342",
+                             foreground=TEXT)
     except Exception:
         pass
     sb = ttk.Scrollbar(right, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=sb.set)
-    tree.pack(side="left", fill="both", expand=True)
-    sb.pack(side="left", fill="y")
+    # grid (not pack): guarantees the tree absorbs ALL extra width
+    # in fullscreen — pack+expand left a dead strip on wide windows
+    right.rowconfigure(0, weight=1)
+    right.columnconfigure(0, weight=1)
+    tree.grid(row=0, column=0, sticky="nsew")
+    sb.grid(row=0, column=1, sticky="ns")
     hintbar = tk.Label(right, text="Tip: click the \u2713 box (or press Space) "
                                    "to pick games — Export / Organize use "
                                    "the picked ones",
                        bg=BG, fg=MUTED, font=FONT_SMALL, anchor="w",
                        padx=8, pady=3)
-    hintbar.pack(side="bottom", fill="x")
+    hintbar.grid(row=1, column=0, columnspan=2, sticky="ew")
 
     bottombar = ttk.Frame(root, style="Card.TFrame", padding=(8, 4))
     bottombar.pack(fill="x", side="bottom")
@@ -1951,7 +2285,10 @@ def run_gui():
             statusvar.set("Folder selected - press Scan to start")
 
     def _depth():
-        return 3
+        # 6 reaches PS4|PS5/<kind>/DLC/<Game>/ files from a drive root
+        # (the I: standard layout is 6 levels deep); shallower roots
+        # simply finish faster.
+        return 6
 
     def scan_drives():
         import shutil
@@ -2014,8 +2351,10 @@ def run_gui():
         """
         all_items = state.get("all_items", [])
         _chk = state.get("checked", set())
-        # picked games are exempt from filters - they always stay visible
-        picked = [it for it in all_items if it.get("path") in _chk]
+        # picked games are exempt from filters - they always stay visible.
+        # they rejoin the SAME sorted list (no teleport to top): pick_order
+        # drives export order, so the display never reorders on pick.
+        exempt = [it for it in all_items if it.get("path") in _chk]
         items = [it for it in all_items if it.get("path") not in _chk]
         want = {f for f, v in state.get("fmtbtns", {}).items()
                 if v.get()} if state.get("fmtbtns") else set(FMTS)
@@ -2071,10 +2410,9 @@ def run_gui():
         except Exception:
             pass
         key_fn = SORTS.get(state.get("sort", "size"), SORTS["size"])[1]
-        _pos = {p: i for i, p in enumerate(state.get("pick_order", []))}
-        picked.sort(key=lambda it: _pos.get(it.get("path"), 10 ** 9))
+        items = exempt + items
         items.sort(key=key_fn)
-        items = picked + items
+        _explicit_focus = focus != "__keep__"
         if focus == "__keep__":
             try:
                 _fs = tree.selection()
@@ -2086,15 +2424,6 @@ def run_gui():
         tree.delete(*tree.get_children())
         _rowmap, _rowrev = {}, {}
         for _i, it in enumerate(items):
-            if picked and _i == len(picked) and len(items) > len(picked):
-                _pst = sum((p.get("size", 0) or 0) for p in picked)
-                _sepr = tree.insert("", "end",
-                            text="-- %d picked \u00b7 %s --"
-                            % (len(picked), fmt_size(_pst)),
-                            values=("", "", "all games below", "", "", "",
-                                     "", ""),
-                            tags=("sep",))
-                state["_sep"] = _sepr
             _is_pick = it.get("path") in _chk
             _mark = "\u2611" if _is_pick else "\u2610"
             _pt = ptype_of(it)
@@ -2128,7 +2457,11 @@ def run_gui():
                     if _rid:
                         tree.focus(_rid)
                         tree.selection_set(_rid)
-                        tree.see(_rid)
+                        # auto-scroll only for explicit jumps (keyboard nav):
+                        # on reload/scan/sort the view must NOT jump back
+                        # down to a stale bottom selection
+                        if _explicit_focus:
+                            tree.see(_rid)
                     break
         update_pick()
         _tot = sum((it.get("size", 0) or 0) for it in items)
@@ -2219,7 +2552,7 @@ def run_gui():
         pick = checked_items()
         if pick:
             _st = sum((it.get("size", 0) or 0) for it in pick)
-            pickvar.set("\u2611 %d picked \u00b7 %s - Export gives these"
+            pickvar.set("\u2611 %d picked \u00b7 %s"
                         % (len(pick), fmt_size(_st)))
         else:
             pickvar.set("")
@@ -2427,6 +2760,15 @@ def run_gui():
                 _ord.append(k)
         refresh()
         statusvar.set("%d picked" % len(_chk))
+
+    def deselect_all():
+        if not state.get("checked"):
+            return
+        _push_hist()
+        state["checked"] = set()
+        state["pick_order"] = []
+        refresh()
+        statusvar.set("Pick cleared")
 
     def _item_index(rowid):
         if not rowid:
@@ -2660,7 +3002,7 @@ def run_gui():
             return
         try:
             im = PILImage.open(io.BytesIO(cv)).convert("RGB")
-            im.thumbnail((180, 180))
+            im.thumbnail((190, 190))
             ph = ImageTk.PhotoImage(im)
             state["photos"] = [ph]
             covervar.config(image=ph, text="")
@@ -2848,6 +3190,13 @@ def run_gui():
         if not old_path or not os.path.exists(old_path):
             statusvar.set("Original file not found")
             return
+        if is_official_pkg(it):
+            # Retail pkgs keep their content-ID names: the device only
+            # accepts a split set (_0.._N) when every part shares one
+            # stem. Never rename; use Fix official to repair bad names.
+            statusvar.set("Official packages are never renamed "
+                          "(device requires original names)")
+            return
         base = build_clean_name_from_item(it)
         if not base:
             statusvar.set("Not enough info to build a name")
@@ -2962,11 +3311,16 @@ def run_gui():
             statusvar.set("Nothing to rename")
             return
         plan = []
+        offskip = [0]
 
         def _build_plan(inc):
             del plan[:]
+            offskip[0] = 0
             for _it in cands:
                 _old = _it.get("path") or ""
+                if is_official_pkg(_it):
+                    offskip[0] += 1
+                    continue
                 _base = build_clean_name_from_item(_it, parts=inc)
                 if not _old or not _base or not os.path.exists(_old):
                     continue
@@ -2982,7 +3336,12 @@ def run_gui():
 
         _build_plan({k: True for k, _ in NAME_PARTS})
         if not plan:
-            statusvar.set("Nothing to rename (names already clean)")
+            if offskip[0]:
+                statusvar.set(
+                    "Nothing to rename (%d official skipped - "
+                    "never renamed)" % offskip[0])
+            else:
+                statusvar.set("Nothing to rename (names already clean)")
             return
         dlg = tk.Toplevel(root)
         dlg.title(f"Batch rename ({len(plan)} items)")
@@ -2994,7 +3353,9 @@ def run_gui():
         dlg.minsize(620, 380)
         btns = tk.Frame(dlg, bg=BG)
         btns.pack(side="bottom", fill="x", padx=14, pady=(6, 14))
-        msgvar = tk.StringVar(value="Double-click a row to exclude it.")
+        msgvar = tk.StringVar(value="Double-click a row to exclude it."
+                              + (" %d official skipped (never renamed)."
+                                 % offskip[0] if offskip[0] else ""))
         tk.Label(dlg, textvariable=msgvar, bg=BG, fg=MUTED,
                  font=FONT_SMALL, anchor="w").pack(side="bottom", fill="x",
                                                    padx=14)
@@ -3076,29 +3437,30 @@ def run_gui():
             for _i in sel:
                 _it, _o, _n = plan[_i]
                 try:
-                    os.rename(_o, _n)
+                    os.rename(_long_path(_o), _long_path(_n))
                 except Exception as ex:
-                    msgvar.set(f"Error: {ex}")
+                    lines.append(f"# FAIL {_o}\t{_n}\t{ex}")
                     continue
                 _apply_path_move(_o, _n)
                 state.setdefault("undo_stack", []).append((_o, _n))
                 lines.append(f"{_o}\t{_n}")
                 n += 1
+            lp = default_batch_log()
+            try:
+                with open(lp, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines) + "\n")
+                state["last_batch_log"] = lp
+            except Exception:
+                pass
             if n:
-                lp = default_batch_log()
-                try:
-                    with open(lp, "w", encoding="utf-8") as fh:
-                        fh.write("\n".join(lines) + "\n")
-                    state["last_batch_log"] = lp
-                except Exception:
-                    pass
                 _set_undo_enabled(True)
                 refresh()
                 statusvar.set(f"Batch: renamed {n} — log: "
-                              f"{os.path.basename(state['last_batch_log'])}")
+                              f"{os.path.basename(lp)}")
                 dlg.destroy()
             else:
-                msgvar.set("Nothing renamed")
+                msgvar.set("Nothing renamed "
+                           f"(log: {os.path.basename(lp)})")
 
         mkbtn(btns, text="Rename selected", style="Accent.TButton",
               command=_do).pack(side="left")
@@ -3106,6 +3468,86 @@ def run_gui():
               command=lambda: show_revert()).pack(side="left", padx=(8, 0))
         mkbtn(btns, text="Close", style="Ghost.TButton",
               command=dlg.destroy).pack(side="right")
+
+    def fix_official_ui():
+        """Repair wrong official names (checked -> selected -> all).
+
+        Finds split sets whose _0 was renamed to a pretty name and
+        restores the original stem (..._0.pkg), proven by the file's
+        own retail header. Unprovable cases are reported, never
+        touched. Logged like a batch rename, so Revert... undoes it.
+        """
+        cands = checked_items()
+        if not cands:
+            try:
+                sel = tree.selection()
+                idxs = sorted(_ix for _ix in
+                              (_item_index(i) for i in sel)
+                              if _ix is not None)
+                cands = [state["items"][i] for i in idxs
+                         if 0 <= i < len(state["items"])]
+            except Exception:
+                cands = []
+        if not cands:
+            cands = list(state.get("items", []))
+        if not cands:
+            statusvar.set("Nothing to check - scan first")
+            return
+        _dirs, _seen = [], set()
+        for _it in cands:
+            _p = _it.get("path") or ""
+            if not _p.lower().endswith(".pkg"):
+                continue
+            try:
+                _dd = os.path.abspath(os.path.dirname(_p))
+            except Exception:
+                continue
+            if _dd not in _seen:
+                _seen.add(_dd)
+                _dirs.append(_dd)
+        pairs, notes = official_rename_repairs(_dirs)
+        if not pairs:
+            statusvar.set("Official names OK"
+                          + (" (%d unfixable)" % len(notes)
+                             if notes else ""))
+            return
+        from tkinter import messagebox as _mb
+        _preview = "\n".join(
+            "%s -> %s" % (os.path.basename(a), os.path.basename(b))
+            for a, b in pairs[:10])
+        if not _mb.askyesno(
+                "Fix official names",
+                "Restore original _0 names for %d file(s)?\n\n"
+                % len(pairs) + _preview
+                + ("\n..." if len(pairs) > 10 else "")
+                + "\n\nProven by each file's own retail header."):
+            return
+        import datetime as _dt
+        lines = [f"# game-library official fix "
+                 f"{_dt.datetime.now():%Y-%m-%d %H:%M:%S}"]
+        n = 0
+        for _o, _n in pairs:
+            try:
+                os.rename(_long_path(_o), _long_path(_n))
+            except Exception as ex:
+                lines.append(f"# FAIL {_o}\t{_n}\t{ex}")
+                continue
+            _apply_path_move(_o, _n)
+            state.setdefault("undo_stack", []).append((_o, _n))
+            lines.append(f"{_o}\t{_n}")
+            n += 1
+        lp = default_batch_log()
+        try:
+            with open(lp, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+            state["last_batch_log"] = lp
+        except Exception:
+            pass
+        if n:
+            _set_undo_enabled(True)
+            refresh()
+        statusvar.set(f"Fixed {n} official name(s) - log: "
+                      f"{os.path.basename(lp)}")
 
     def organize_ui():
         """Move scanned games into 'Game Library/<Game>/' subfolders.
@@ -3129,9 +3571,7 @@ def run_gui():
         if not cands:
             cands = checked_items()
         if not cands:
-            cands = list(state.get("items", []))
-        if not cands:
-            statusvar.set("Nothing to organize - scan first")
+            statusvar.set("Select items first - nothing organized")
             return
         _all = list(state.get("items", []))
         folder = state.get("folder", "")
@@ -3163,21 +3603,56 @@ def run_gui():
                 "Move these into 'Game Library/<Game>/' subfolders?\n\n"
                 + "\n".join(_preview[:10])
                 + ("\n..." if len(_preview) > 10 else "")
-                + "\n\nGames are grouped by Title ID under "
-                  "Official/ FPKG/ Images/ kind folders, with "
-                  "Base / Updates / DLC inside."):
+                + "\n\nOnly the %d selected item(s) will be moved. "
+                  "Layout per console: PS4|PS5/FPKG/ flat "
+                  "(DLC in FPKG/DLC/<Game>/), PS4|PS5/Images/ flat "
+                  "(DLC in Images/DLC/<Game>/), PS4|PS5/Official PKG/<Game>/ "
+                  "(base+update together, DLC inside)." % len(cands)):
             return
         statusvar.set("Organizing...")
         root.update_idletasks()
+        # progress popup: always-on-top so minimizing the main window
+        # can NOT hide an in-flight organize (non-modal, no cancel:
+        # moves are atomic per item, aborting mid-run would strand files)
+        _orgdlg = tk.Toplevel(root)
+        _orgdlg.title("Organizing...")
+        try:
+            _orgdlg.transient(root)
+            _orgdlg.attributes("-topmost", True)
+            _orgdlg.resizable(False, False)
+            _orgdlg.protocol("WM_DELETE_WINDOW", lambda: None)
+        except Exception:
+            pass
+        _orglbl = ttk.Label(_orgdlg, text="Preparing...",
+                            font=("Segoe UI", 10))
+        _orglbl.pack(padx=18, pady=(14, 6), anchor="w")
+        _orgbar = ttk.Progressbar(_orgdlg, mode="determinate",
+                                  maximum=100, length=360)
+        _orgbar.pack(padx=18, pady=(0, 16))
+        _orgbar["value"] = 0
+        try:
+            _orgdlg.update_idletasks()
+            _ox = root.winfo_rootx() + (root.winfo_width() - 400) // 2
+            _oy = root.winfo_rooty() + (root.winfo_height() - 120) // 2
+            _orgdlg.geometry("+%d+%d" % (max(0, _ox), max(0, _oy)))
+        except Exception:
+            pass
 
         def _work():
             try:
                 _moved_all, _skip_all = [], []
 
                 def _prog(n, total, _nm):
+                    def _ui():
+                        try:
+                            _orgbar["value"] = 100.0 * n / max(1, total)
+                            _orglbl.config(
+                                text=f"Organizing {n}/{total} — {_nm}")
+                        except Exception:
+                            pass
+                        statusvar.set(f"Organizing {n}/{total}...")
                     try:
-                        root.after(0, statusvar.set,
-                                   f"Organizing {n}/{total}...")
+                        root.after(0, _ui)
                     except Exception:
                         pass
                 for _rt, _its in by_root.items():
@@ -3189,20 +3664,50 @@ def run_gui():
             except Exception as _ex:
                 import traceback as _tb
                 try:
-                    with open("organize_error.log", "a",
+                    with open(os.path.join(_app_dir(),
+                                           "organize_error.log"), "a",
                               encoding="utf-8") as _fh:
                         _fh.write(_tb.format_exc() + "\n")
                 except Exception:
                     pass
+                # Never lose moves: a crash must still leave a move log
+                # behind, otherwise moved files can not be reverted.
                 try:
-                    root.after(0, statusvar.set,
-                               "Organize failed: %s (see organize_error.log)"
-                               % _ex)
+                    import datetime as _dt3
+                    _plp = os.path.join(
+                        _app_dir(),
+                        "organize_%s_PARTIAL.log"
+                        % _dt3.datetime.now().strftime("%Y%m%d_%H%M%S"))
+                    with open(_plp, "w", encoding="utf-8") as _fh:
+                        _ts = _dt3.datetime.now().strftime(
+                            "%Y-%m-%d %H:%M:%S")
+                        _fh.write(f"# game-library organize PARTIAL "
+                                  f"(crashed: {_ex}) {_ts}\n")
+                        for _o, _n in _moved_all:
+                            _fh.write(f"{_o}\t{_n}\n")
+                    state["last_organize_log"] = _plp
+                except Exception:
+                    pass
+
+                def _fail():
+                    try:
+                        _orgdlg.destroy()
+                    except Exception:
+                        pass
+                    statusvar.set(
+                        "Organize failed: %s (see organize_error.log)"
+                        % _ex)
+                try:
+                    root.after(0, _fail)
                 except Exception:
                     pass
                 return
 
             def _done():
+                try:
+                    _orgdlg.destroy()
+                except Exception:
+                    pass
                 refresh()
                 _msg = ("Organized %d into folders"
                         % len(_moved_all))
@@ -3251,10 +3756,7 @@ def run_gui():
         # child that originally lived inside it
         pairs = sorted(pairs, key=lambda p: len(
             os.path.abspath(p[0]).split(os.sep)))
-        rev, skip = apply_revert(
-            [p for p in pairs
-             if not os.path.lexists(_long_path(p[1]))
-             and os.path.lexists(_long_path(p[0]))])
+        rev, skip = apply_revert(pairs)
         for cur, rst in rev:
             _apply_path_move(cur, rst)
         # best-effort: remove emptied 'Game Library' subfolders
@@ -3310,9 +3812,7 @@ def run_gui():
             statusvar.set("Revert: no valid entries in "
                           + os.path.basename(log_path))
             return
-        rev, skip = apply_revert(
-            [p for p in pairs
-             if not os.path.exists(p[1]) and os.path.exists(p[0])])
+        rev, skip = apply_revert(pairs)
         for cur, rst in rev:
             _apply_path_move(cur, rst)
         refresh()
@@ -3362,7 +3862,7 @@ if __name__ == "__main__":
         folder = sys.argv[2]
         sort = "size"
         fmts = None
-        depth = 3
+        depth = 6
         fresh = False
         consoles = None
         search_q = ""
@@ -3403,7 +3903,7 @@ if __name__ == "__main__":
                 search_q = a.split("=", 1)[1].strip().lower()
             elif a.startswith("--depth="):
                 try:
-                    depth = max(1, min(4, int(a.split("=", 1)[1])))
+                    depth = max(1, min(8, int(a.split("=", 1)[1])))
                 except Exception:
                     pass
             elif a.endswith(".pdf") or a.endswith(".txt"):
