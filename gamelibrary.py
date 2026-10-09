@@ -121,25 +121,39 @@ def norm_ptype(t):
     return "game"
 
 
-def resolve_ptype(raw_type, path):
+def resolve_ptype(raw_type, path, content_id=""):
     """Final game/dlc/patch decision for one file. Never raises.
 
-    The PKG header Type wins whenever it says something explicit
-    (e.g. 'Application (APP)' = base game). Only when the header is
-    missing/unknown ('', '-') do filename hints (dlc/unlocker) and a
-    parent folder literally named 'DLC' get a vote — scene DLC dumps
-    (Hitman elusive packs, MK1 characters, DUPLEX unlockers) ship
-    with blank headers, while base games always carry 'Application'.
+    The PKG header Type wins, with evidence-based exceptions that
+    only ever demote game -> dlc (never touch patch/dlc):
+    - content-ID keywords (unlock/upgrade/bonus/...) and filename
+      hints (dlc/unlock/backport/...): backports, unlockers and DLC
+      dumps are add-ons even when built as Application containers
+      (FULLGAMEUNLOCK00) or scene-renamed;
+    - when the header is missing/unknown, a parent folder literally
+      named 'DLC' also decides (a base game never lives directly in
+      one, verified on the library drive).
     """
     p = norm_ptype(raw_type)
-    if p != "game" or (raw_type or "").strip() not in ("", "-"):
+    if p != "game":
         return p
+    try:
+        _cid = (content_id or "").lower()
+    except Exception:
+        _cid = ""
+    if any(w in _cid for w in ("unlock", "upgrade", "bonus", "pass",
+                                "pack", "bundle", "addon", "addcont",
+                                "dlc")):
+        return "dlc"
     try:
         _fn = os.path.basename(path or "").lower()
     except Exception:
         _fn = ""
-    if "dlc" in _fn or "unlocker" in _fn or "addcont" in _fn:
+    if "dlc" in _fn or "unlock" in _fn or "addcont" in _fn \
+            or "backport" in _fn:
         return "dlc"
+    if (raw_type or "").strip() not in ("", "-"):
+        return p
     try:
         _parts = os.path.dirname(os.path.abspath(path)).split(os.sep)
     except Exception:
@@ -270,24 +284,39 @@ def _cache_key(path):
 
 
 def _dump_fallback_item(path):
-    """Item for unparseable image dumps (raw exfat/ffpfsc: no PKG
-    container, so the header parser fails). Returns dict or None.
-    Never raises. Identity comes from the filename: title = basename,
-    title ID = CUSA/PPSA (or PS3 serial) pattern, console follows the
-    ID. Dumps are base content unless named/located like DLC.
+    """Item for unparseable files: raw image dumps (exfat/ffpfsc, no PKG
+    container) and pkgs with an unknown header (e.g. backport magic)
+    that carry an explicit DLC signal in their name or parent folder.
+    Returns dict or None. Never raises. Identity comes from the
+    filename: title = basename, title ID = CUSA/PPSA (or PS3 serial)
+    pattern, console follows the ID. Anything without a DLC signal
+    stays an error (no invented identities for possibly-corrupt bases).
     """
     import re as _re
     try:
         if not path or os.path.isdir(path):
             return None
         _fmt = fmt_of_path(path)
-        if _fmt not in ("exfat", "ffpfsc", "ffpkg"):
-            return None
         _bn = os.path.basename(path.rstrip("/\\"))
-        _stem = _re.sub(r"\.(exfat|ffpfsc|ffpkg)$", "", _bn,
+        if _fmt == "pkg":
+            _fn_low = _bn.lower()
+            _sig_words = ("dlc", "unlock", "addcont", "backport")
+            _has_fn = any(w in _fn_low for w in _sig_words)
+            try:
+                _parts = os.path.dirname(
+                    os.path.abspath(path)).split(os.sep)
+            except Exception:
+                _parts = []
+            _has_dir = any(x.strip().lower() == "dlc" for x in _parts)
+            if not (_has_fn or _has_dir):
+                return None
+        elif _fmt not in ("exfat", "ffpfsc", "ffpkg"):
+            return None
+        _stem = _re.sub(r"\.(exfat|ffpfsc|ffpkg|pkg)$", "", _bn,
                         flags=_re.I)
         _m = _re.search(
-            r"\b((?:CUSA|PPSA)\d{5}|(?:NP|BL|BC)[A-Z]{2}\d{4,5})\b",
+            r"(?<![A-Z0-9])((?:CUSA|PPSA)\d{5}|(?:NP|BL|BC)[A-Z]{2}"
+            r"\d{4,5})(?![A-Z0-9])",
             _stem.upper())
         _tid = _m.group(1) if _m else "-"
         _title = _stem
@@ -342,9 +371,12 @@ def summarize(path, cache=None, save_cover=True):
                 _r2 = parse_pkg(path)
                 _rd2 = dict(_r2.get("rows", [])) if isinstance(_r2, dict) else {}
                 d["ptype_raw"] = (_rd2.get("Type", "") or "").strip()
+                d["content_id"] = (
+                    _rd2.get("Content ID", "") or "").strip()
             except Exception:
                 d["ptype_raw"] = ""
-        d["ptype"] = resolve_ptype(d.get("ptype_raw", ""), path)
+        d["ptype"] = resolve_ptype(d.get("ptype_raw", ""), path,
+                                   d.get("content_id", ""))
         if not d.get("sig"):
             try:
                 d["sig"] = pkg_signature(path)
@@ -408,7 +440,9 @@ def summarize(path, cache=None, save_cover=True):
            "fmt": fmt_of_path(path), "fa": is_farsi(path),
            "sig": pkg_signature(path),
            "ptype_raw": _ptype_raw,
-           "ptype": resolve_ptype(_ptype_raw, path),
+           "content_id": (rd.get("Content ID", "") or "").strip(),
+           "ptype": resolve_ptype(_ptype_raw, path,
+                                  rd.get("Content ID", "")),
            "cover": cover}
     if cache is not None and save_cover:
         try:
@@ -750,8 +784,9 @@ def pkg_signature(path):
 
     Retail (signed) headers carry the high bit at u32be@0x04
     (0x83000001); fakes built for jailbroken consoles have 0x00000001.
-    PS5 FIH uses hdr[5] (0x80 = official). Split parts (*_N.pkg) have
-    no header — resolved via the sibling _0 file.
+    PS5 FIH uses hdr[5] (0x80 = official). LIH is a scene backport
+    wrapper (no retail issuer) — always fake. Split parts (*_N.pkg)
+    have no header — resolved via the sibling _0 file.
     """
     import re as _re
     import struct as _st
@@ -775,6 +810,8 @@ def pkg_signature(path):
             return ""
         if _h[:4] == b"\x7fFIH":
             return "official" if _h[5] == 0x80 else "fpkg"
+        if _h[:4] == b"\x7fLIH":
+            return "fpkg"
         if _h[:4] == b"\x7fCNT":
             return ("official"
                     if _st.unpack_from(">I", _h, 4)[0] & 0x80000000
