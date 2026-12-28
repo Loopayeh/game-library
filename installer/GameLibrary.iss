@@ -1,6 +1,6 @@
 ; Game Library installer script (Inno Setup 6)
 #define MyAppName "Game Library"
-#define MyAppVersion "v1.0.5"
+#define MyAppVersion "v1.3.1"
 #define MyAppPublisher "Loopayeh"
 #define MyAppExeName "GameLibrary.exe"
 
@@ -12,10 +12,10 @@ AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\Loopayeh\Game Library
 DefaultGroupName=Game Library
 OutputDir=..\dist
-OutputBaseFilename=GameLibrary-Setup-v1.0.5
+OutputBaseFilename=GameLibrary-Setup-v1.3.1
 Compression=lzma2/max
 SolidCompression=yes
-PrivilegesRequired=admin
+PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=..\assets\logo.ico
@@ -29,7 +29,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "GameLibrary.exe"; DestDir: "{app}"; Flags: ignoreversion
+; folder build (EXE + _internal) — opens fast, no single-file extraction on every start
+Source: "..\dist\GameLibrary-1.3.1-Folder\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "logo.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "Uninstall.cmd"; DestDir: "{app}"; Flags: ignoreversion
 

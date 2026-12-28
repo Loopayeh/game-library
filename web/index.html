@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Game Library</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app">
+  <!-- ======================= top bar ======================= -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo-wrap"><img src="../assets/logo.png" class="brand-logo" alt="Game Library"></div>
+      <div class="brand-text">
+        <div class="brand-title">Game Library</div>
+        <div class="brand-sub">PS3 · PS4 · PS5 archive</div>
+      </div>
+    </div>
+
+    <div class="search-wrap" id="search-wrap">
+      <svg class="ic search-ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.4-3.4"/></svg>
+      <input id="search" type="text" placeholder="Search titles, Title IDs, regions, paths…" autocomplete="off" spellcheck="false">
+      <button id="search-clear" class="icon-btn hidden" title="Clear search (Esc)">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+
+    <div class="top-actions">
+      <div class="seg" id="view-seg" role="tablist" title="View">
+        <button class="seg-btn active" data-view="covers" title="Cover wall">
+          <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/></svg>
+          Covers
+        </button>
+        <button class="seg-btn" data-view="list" title="Compact list">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          List
+        </button>
+      </div>
+
+      <div class="select-wrap">
+        <select id="sort" title="Sort">
+          <option value="title">Title A–Z</option>
+          <option value="size">Size, largest first</option>
+          <option value="added">Newest added</option>
+          <option value="modified">Recently modified</option>
+        </select>
+        <svg class="ic chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+      </div>
+
+      <button id="btn-folder" class="btn ghost" title="Scan a folder of games">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+        <span class="btn-label">Folder…</span>
+      </button>
+      <button id="btn-drives" class="btn primary" title="Scan drives">
+        <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="6" rx="2"/><rect x="3" y="13" width="18" height="6" rx="2"/><circle cx="7" cy="8" r=".8" fill="currentColor" stroke="none"/><circle cx="7" cy="16" r=".8" fill="currentColor" stroke="none"/><path d="M11 8h6M11 16h6"/></svg>
+        <span class="btn-label">Scan drives</span>
+      </button>
+      <button id="btn-sync" class="btn ghost" title="Sync the library with the disk (find new, removed, moved or changed files)">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg>
+        <span class="btn-label">Sync</span>
+      </button>
+
+      <div class="menu-wrap">
+        <button id="btn-tools" class="btn tool-btn" title="Tools — organize, rename, revert, health">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M14.5 6.5a4 4 0 0 0-5.2 5.2L3 18l3 3 6.3-6.3a4 4 0 0 0 5.2-5.2l-2.4 2.4-2.1-.6-.6-2.1z"/></svg>
+          <span class="btn-label">Tools</span>
+          <svg class="ic chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <div id="tools-menu" class="menu menu-wide hidden">
+          <div class="menu-label">Organize &amp; rename</div>
+          <button class="menu-item" data-act="organize"><svg class="ic" viewBox="0 0 24 24"><path d="M4 7h6l2 2h8"/><path d="M4 7v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><path d="M12 11v6m0 0-2.5-2.5M12 17l2.5-2.5"/></svg><span>Organize into folders…</span><span class="menu-badge" data-badge="organize"></span></button>
+          <button class="menu-item" data-act="batch"><svg class="ic" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="5" rx="1.5"/><rect x="4" y="11" width="16" height="5" rx="1.5"/><rect x="4" y="18" width="10" height="2.5" rx="1.2"/></svg><span>Batch rename…</span><span class="menu-badge" data-badge="batch"></span></button>
+          <button class="menu-item" data-act="official"><svg class="ic" viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.4 3 7.6 7 9 4-1.4 7-4.6 7-9V6z"/><path d="m9 12 2 2 4-4"/></svg><span>Fix official names…</span></button>
+          <button class="menu-item" data-act="rename"><svg class="ic" viewBox="0 0 24 24"><path d="M4 20h4l10-10-4-4L4 16z"/><path d="m13 7 4 4"/></svg><span>Rename selected…</span></button>
+          <div class="menu-sep"></div>
+          <div class="menu-label">Undo &amp; restore</div>
+          <button class="menu-item" data-act="revert-organize"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.3-5.7"/><path d="M4 5v5h5"/></svg><span>Revert last organize</span><span class="menu-badge" data-badge="org-logs"></span></button>
+          <button class="menu-item" data-act="revert-rename"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.3-5.7"/><path d="M4 5v5h5"/></svg><span>Revert renames…</span><span class="menu-badge" data-badge="ren-logs"></span></button>
+          <div class="menu-sep"></div>
+          <div class="menu-label">Archive</div>
+          <button class="menu-item" data-act="health"><svg class="ic" viewBox="0 0 24 24"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg><span>Archive health check…</span></button>
+          <button class="menu-item" data-act="tools"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>All library tools…</span></button>
+        </div>
+      </div>
+
+      <div class="menu-wrap">
+        <button id="btn-library" class="btn ghost" title="Library actions">
+          <span class="btn-label">Library</span>
+          <svg class="ic chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <div id="library-menu" class="menu hidden">
+          <button class="menu-item" data-act="save-lib"><svg class="ic" viewBox="0 0 24 24"><path d="M5 3h11l3 3v15H5z"/><path d="M8 3v6h7V3M8 21v-7h8v7"/></svg><span>Save library snapshot…</span></button>
+          <button class="menu-item" data-act="open-lib"><svg class="ic" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v5m0 0-2-2m2 2 2-2"/></svg><span>Open library snapshot…</span></button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" data-act="sync"><svg class="ic" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg><span>Sync with disk</span></button>
+          <button class="menu-item" data-act="rescan"><svg class="ic" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg><span>Rescan current source (fresh)</span></button>
+          <button class="menu-item" data-act="folder-scan"><svg class="ic" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>Scan a folder…</span></button>
+          <button class="menu-item" data-act="drives-scan"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="6" rx="2"/><rect x="3" y="13" width="18" height="6" rx="2"/></svg><span>Scan drives…</span></button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" data-act="updates"><svg class="ic" viewBox="0 0 24 24"><path d="M12 4v11m0 0-4-4m4 4 4-4"/><path d="M5 19h14"/></svg><span>Check for updates</span></button>
+          <button class="menu-item" data-act="about"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg><span>About Game Library</span></button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- ======================= workspace ======================= -->
+  <div class="workspace">
+    <aside class="sidebar">
+      <div class="side-scroll" id="side-filters"></div>
+      <div class="stats-card" id="stats-card">
+        <div class="stats-cap">LIBRARY</div>
+        <div class="stats-total" id="stats-total">0 titles</div>
+        <div class="stats-size" id="stats-size">0 B</div>
+        <div class="type-bar" id="type-bar"><span class="tb-base"></span><span class="tb-upd"></span><span class="tb-dlc"></span></div>
+        <div class="stats-legend" id="stats-legend"></div>
+        <button class="stats-link" id="btn-health" title="Check missing files, duplicates and broken sets">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg>
+          Verify archive
+        </button>
+      </div>
+    </aside>
+
+    <main class="center">
+      <div class="center-head">
+        <div class="center-titles">
+          <div class="center-title" id="center-title">All games</div>
+          <div class="center-sub" id="center-sub">No library loaded</div>
+        </div>
+        <div class="center-tools">
+          <button id="btn-select-all" class="btn ghost small" title="Pick every visible title (for export / batch tools)">
+            <svg class="ic" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>
+            Select all
+          </button>
+        </div>
+      </div>
+      <div class="center-body" id="center-body">
+        <div id="cover-view" class="cover-grid"></div>
+        <div id="list-view" class="list-view hidden">
+          <div class="list-head">
+            <div class="c-pick"></div><div class="c-thumb"></div><div class="c-title">Title</div>
+            <div class="c-type">Type</div><div class="c-con">Console</div><div class="c-fmt">Format</div>
+            <div class="c-tid">Title ID</div><div class="c-ver">Version</div><div class="c-size">Size</div><div class="c-added">Added</div>
+          </div>
+          <div id="list-rows" class="list-rows"></div>
+        </div>
+        <div id="empty-view" class="empty-view hidden"></div>
+      </div>
+    </main>
+
+    <aside class="details" id="details">
+      <div class="details-head"><span>DETAILS</span><span id="det-tag" class="det-tag"></span></div>
+      <div class="details-body" id="details-body"></div>
+    </aside>
+  </div>
+
+  <!-- ======================= status bar ======================= -->
+  <footer class="statusbar">
+    <div class="status-left">
+      <span class="status-dot" id="status-dot"></span>
+      <span id="status-text">Starting…</span>
+    </div>
+    <div class="status-right">
+      <span id="pick-summary" class="pick-summary">No picks</span>
+      <button id="btn-clear-picks" class="btn ghost small" disabled>Clear picks</button>
+      <button id="btn-copy" class="btn ghost small" disabled title="Copy the list as text">
+        <svg class="ic" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
+        Copy
+      </button>
+      <button id="btn-txt" class="btn ghost small" disabled title="Export a plain text list">TXT</button>
+      <button id="btn-pdf" class="btn primary small" disabled title="Export the picked / selected titles as PDF">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M12 4v11m0 0-4-4m4 4 4-4"/><path d="M5 19h14"/></svg>
+        Export PDF
+      </button>
+    </div>
+  </footer>
+
+  <!-- scanning overlay -->
+  <div id="scan-overlay" class="overlay hidden">
+    <div class="scan-card">
+      <div class="spinner"></div>
+      <div class="scan-title" id="scan-title">Scanning your library…</div>
+      <div class="scan-detail" id="scan-detail">Looking for games</div>
+      <div class="scan-bar"><div class="scan-fill" id="scan-fill"></div></div>
+      <div class="scan-foot">
+        <span id="scan-count" class="scan-count"></span>
+        <button id="btn-cancel-scan" class="btn ghost small">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- busy overlay for blocking operations -->
+  <div id="busy-overlay" class="overlay hidden">
+    <div class="scan-card small">
+      <div class="spinner"></div>
+      <div class="scan-title" id="busy-title">Working…</div>
+      <div class="scan-detail" id="busy-detail"></div>
+    </div>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root"></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,24 +1,32 @@
 #!/usr/bin/env python3
 """Game Library — scan a folder of PS3/PS4/PS5 games, show a table, export customer PDF.
 
-Parse engine is imported from pkg-viewer (no copy): D:/OpenCode/pkg-viewer/pkgviewer.py
-(same copy the frozen exe bundles, so source runs behave identically).
+Parse engine is imported from the sibling pkg-viewer checkout (no copy);
+the frozen exe bundles the very same module, so source runs behave alike.
 """
 import concurrent.futures as _fut
 import hashlib as _hl
 import io
 import json as _json
 import os
+import re
 import sys
 import tempfile
 import threading as _th
 import time as _time
 
-sys.path.insert(0, os.path.join("D:", os.sep, "OpenCode", "pkg-viewer"))
+# pkg-viewer sits next to this repo (…/OpenCode/pkg-viewer). Keep the old
+# D:\OpenCode path as a fallback so a moved checkout still starts.
+for _pvd in (os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "pkg-viewer"),
+        os.path.join("D:" + os.sep, "OpenCode", "pkg-viewer")):
+    if os.path.isdir(_pvd):
+        sys.path.insert(0, _pvd)
+        break
 from pkgviewer import (parse_pkg, read_entry_bytes, fmt_size,  # noqa: E402
                        _ps3_folder_base)
 
-SUPPORTED_EXTS = (".pkg", ".exfat", ".ffpfsc", ".ffpkg")
+SUPPORTED_EXTS = (".pkg", ".iso", ".exfat", ".ffpfsc", ".ffpkg")
 
 SORTS = {
     "size": ("Size ↓", lambda s: (-(s.get("size", 0) or 0),
@@ -28,13 +36,13 @@ SORTS = {
                                          (s.get("title") or "").lower())),
 }
 
-FMTS = ("pkg", "exfat", "ffpfsc", "ffpkg", "folder")
+FMTS = ("pkg", "iso", "exfat", "ffpfsc", "ffpkg", "folder")
 
 FA_WORD = "farsi"
 
 SHOP_NAME = "Loopayeh"
 
-APP_VERSION = "v1.0.5"  # bump on every release — the updater compares this
+APP_VERSION = "v1.3.1"  # bump on every release - the updater compares this
 UPDATE_REPO = "Loopayeh/game-library"
 SUPPORT_ADDR = "0x839a30D52Ef7D2b53e818b9931efd7FE6F472e50"  # USDT (BEP-20)
 SUPPORT_URL = ("https://link.trustwallet.com/send?coin=20000714&address="
@@ -56,16 +64,20 @@ def fmt_of_path(path):
     return ext if ext in FMTS else ext or "?"
 
 
-# Same colors as the pkg-viewer format badge.
+# Shared colour signature with PKG Viewer (pkgviewer.py): the same palette
+# and the same format icons (assets/icons in PKG Viewer, web/icons here).
 FMT_COLORS = {
-    "exfat": "#e2f985",
-    "ffpfsc": "#b693f1",
-    "ffpkg": "#e17b7b",
-    "folder": "#b8c4d8",
-    "pkg-ps3": "#e8a34c",
-    "pkg-ps5": "#91c8f6",
-    "pkg-ps4": "#8fd694",
+    "pkg": "#4f8ef7",      # PKG / FPKG blue
+    "iso": "#d88243",      # ISO orange (PKG Viewer ISO icon)
+    "exfat": "#3dd6b0",    # EXF teal
+    "ffpfsc": "#f2b84b",   # PFS amber
+    "ffpkg": "#9b6ddb",    # FPK purple
+    "folder": "#8f9bb3",   # APP slate
 }
+COLOR_UNKNOWN = "#6b7280"
+# Console + signature colours (identical to PKG Viewer's badge palette)
+CONSOLE_COLORS = {"ps3": "#e8a34c", "ps4": "#5fa8ff", "ps5": "#f1f3f8"}
+SIG_COLORS = {"fpkg": "#4f8ef7", "official": "#10b981", "": COLOR_UNKNOWN}
 
 
 def console_of(it):
@@ -121,8 +133,15 @@ def norm_ptype(t):
     return "game"
 
 
-def resolve_ptype(raw_type, path, content_id=""):
-    """Final game/dlc/patch decision for one file. Never raises.
+# PS5 add-on pkgs carry no applicationCategoryType (header Type is "-")
+# and only a ~1 MB param.json stub, so nothing in the header tells them
+# apart from a base game. A real base app is never this small (the
+# smallest one on the library drive is ~600 MB), hence this cut-off.
+DLC_MAX_BYTES = 100 * 1024 * 1024
+
+
+def resolve_ptype(raw_type, path, content_id="", size=0, fmt="pkg"):
+    """Final game/dlc/patch decision for one item. Never raises.
 
     The PKG header Type wins, with evidence-based exceptions that
     only ever demote game -> dlc (never touch patch/dlc):
@@ -130,9 +149,11 @@ def resolve_ptype(raw_type, path, content_id=""):
       hints (dlc/unlock/backport/...): backports, unlockers and DLC
       dumps are add-ons even when built as Application containers
       (FULLGAMEUNLOCK00) or scene-renamed;
-    - when the header is missing/unknown, a parent folder literally
-      named 'DLC' also decides (a base game never lives directly in
-      one, verified on the library drive).
+    - when the header is missing/unknown: a parent folder literally
+      named 'DLC' decides, and so does a tiny .pkg size (< 100 MB,
+      >= 64 KB) -- PS5 DLC stubs sit next to the base pkg. Folders and
+      images are never classified DLC by size (a tiny stub folder is
+      not an add-on).
     """
     p = norm_ptype(raw_type)
     if p != "game":
@@ -154,6 +175,12 @@ def resolve_ptype(raw_type, path, content_id=""):
         return "dlc"
     if (raw_type or "").strip() not in ("", "-"):
         return p
+    try:
+        _sz = int(size or 0)
+    except (TypeError, ValueError):
+        _sz = 0
+    if (fmt or "").lower() == "pkg" and 64 * 1024 <= _sz < DLC_MAX_BYTES:
+        return "dlc"
     try:
         _parts = os.path.dirname(os.path.abspath(path)).split(os.sep)
     except Exception:
@@ -186,9 +213,9 @@ def drive_of(it):
         return "?"
 
 
-# TYPE badge: same idea as the PKG-manager pills (green base, gold DLC).
+# TYPE badge: PKG Viewer's type pill colours (green base, blue update, orange DLC).
 PTYPE_LABEL = {"game": "BASE", "patch": "UPDATE", "dlc": "DLC"}
-PTYPE_COLORS = {"game": "#8fd694", "patch": "#91c8f6", "dlc": "#e8a34c"}
+PTYPE_COLORS = {"game": "#10b981", "patch": "#5fa8ff", "dlc": "#f59e5b"}
 
 
 def ptype_of(it):
@@ -197,22 +224,18 @@ def ptype_of(it):
 
 
 def fmt_tag(it):
-    """Color tag for an item: pkg splits into ps3/ps4/ps5 via platform."""
+    """Format colour tag for an item (pkg / exfat / ffpfsc / ffpkg / folder)."""
     f = (it.get("fmt") or "?").lower()
-    if f == "pkg":
-        pl = (it.get("platform") or "").lower()
-        if "ps3" in pl:
-            return "pkg-ps3"
-        if "ps4" in pl or "cnt" in pl:
-            return "pkg-ps4"
-        if "ps5" in pl:
-            return "pkg-ps5"
-        return "pkg-" + console_of(it)
     return f if f in FMT_COLORS else "?"
 
 
 def fmt_color(it):
-    return FMT_COLORS.get(fmt_tag(it), "#6b7280")
+    return FMT_COLORS.get(fmt_tag(it), COLOR_UNKNOWN)
+
+
+def sig_color(it):
+    s = (it.get("sig") or "").lower()
+    return SIG_COLORS.get(s, COLOR_UNKNOWN)
 
 
 def cover_bytes_of(r, limit=8_000_000):
@@ -240,22 +263,41 @@ def cover_bytes_of(r, limit=8_000_000):
     return b""
 
 
-# Cache: single JSON file next to the game-library repo.
+# Cache lives in the user's data folder (writable even when the exe sits in
+# Program Files, and not wiped like PyInstaller's _MEIPASS temp dir).
 # Key = abspath + size + mtime. Everything scan needs lives here:
 # parsed title/id/region/version + cover path on disk. Cover PNGs are
 # written once to the cache dir, so a re-scan never re-reads the image.
-_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          ".gamelibrary_cache")
+def _user_data_dir():
+    """Writable per-user folder for cache, logs and settings."""
+    base = (os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+            or os.path.expanduser("~"))
+    d = os.path.join(base, "Loopayeh", "GameLibrary")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+_CACHE_DIR = os.path.join(_user_data_dir(), "cache")
 _CACHE_FILE = os.path.join(_CACHE_DIR, "cache.json")
+_LEGACY_CACHE_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), ".gamelibrary_cache",
+    "cache.json")
 _CACHE_LOCK = _th.Lock()
 
 
 def _cache_load():
-    try:
-        with open(_CACHE_FILE, "r", encoding="utf-8") as fh:
-            return _json.load(fh)
-    except Exception:
-        return {}
+    for _f in (_CACHE_FILE, _LEGACY_CACHE_FILE):
+        try:
+            with open(_f, "r", encoding="utf-8") as fh:
+                data = _json.load(fh)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            continue
+    return {}
 
 
 def _cache_save(cache):
@@ -270,17 +312,23 @@ def _cache_save(cache):
 
 
 def _cache_key(path):
+    ap = os.path.abspath(path)
     try:
-        st = os.stat(path) if not os.path.isdir(path) else None
-        if st is not None:
-            return f"{os.path.abspath(path)}|{st.st_size}|{int(st.st_mtime)}"
-        # app folder: key on param.json mtime + total file count
+        if not os.path.isdir(path):
+            st = os.stat(_long_path(path))
+            return f"{ap}|{st.st_size}|{st.st_mtime_ns}"
+        # app folder: param.json stat + folder mtime (instant, no tree walk;
+        # the folder mtime changes when entries are added/removed)
         pj = os.path.join(path, "sce_sys", "param.json")
-        pst = os.stat(pj)
-        n = sum(len(fns) for _, _, fns in os.walk(path))
-        return f"{os.path.abspath(path)}|dir:{n}|{int(pst.st_mtime)}"
+        pst = os.stat(_long_path(pj))
+        dst = os.stat(_long_path(path))
+        return f"{ap}|dir:{pst.st_size}:{pst.st_mtime_ns}:{dst.st_mtime_ns}"
     except OSError:
-        return f"{os.path.abspath(path)}|unknown"
+        try:
+            st = os.stat(_long_path(path))
+            return f"{ap}|{st.st_size}|{st.st_mtime_ns}"
+        except OSError:
+            return f"{ap}|unknown"
 
 
 def _dump_fallback_item(path):
@@ -344,19 +392,20 @@ def _dump_fallback_item(path):
                 "fmt": _fmt, "fa": is_farsi(path),
                 "sig": "",
                 "ptype_raw": "",
-                "ptype": resolve_ptype("", path),
+                "ptype": resolve_ptype("", path, "", _sz, _fmt),
                 "cover": b""}
     except Exception:
         return None
 
 
-def summarize(path, cache=None, save_cover=True):
+def summarize(path, cache=None, save_cover=True, key_extra=""):
     """Parse one game path -> dict for the list. Never raises.
 
     cache: dict from _cache_load() (shared, lock-protected on write).
+    key_extra: extra cache-key suffix (e.g. split-part fingerprint).
     On a cache hit this returns in milliseconds without touching the image.
     """
-    key = _cache_key(path)
+    key = _cache_key(path) + (("|" + key_extra) if key_extra else "")
     hit = cache.get(key) if cache is not None else None
     if hit and "ptype" in hit and (not hit.get("cover_file")
                 or os.path.isfile(hit["cover_file"])):
@@ -376,7 +425,8 @@ def summarize(path, cache=None, save_cover=True):
             except Exception:
                 d["ptype_raw"] = ""
         d["ptype"] = resolve_ptype(d.get("ptype_raw", ""), path,
-                                   d.get("content_id", ""))
+                                   d.get("content_id", ""),
+                                   d.get("size", 0), d.get("fmt", "pkg"))
         if not d.get("sig"):
             try:
                 d["sig"] = pkg_signature(path)
@@ -442,7 +492,8 @@ def summarize(path, cache=None, save_cover=True):
            "ptype_raw": _ptype_raw,
            "content_id": (rd.get("Content ID", "") or "").strip(),
            "ptype": resolve_ptype(_ptype_raw, path,
-                                  rd.get("Content ID", "")),
+                                  rd.get("Content ID", ""),
+                                  r.get("size", 0), fmt_of_path(path)),
            "cover": cover}
     if cache is not None and save_cover:
         try:
@@ -492,81 +543,166 @@ _SKIP_DIRS = {"system volume information", "$recycle.bin", "windows",
                "program files", "program files (x86)", "programdata",
                "perflogs", "recovery", "esd", "config.msi", "msocache",
                "$windows.~bt", "$windows.~ws", "$winreagent",
-               "game list"}
+               # dev / tool folders: a drive scan must not flood the
+               # library with build outputs, repos or our own cache
+               "node_modules", ".git", "__pycache__", "obj", "dist", "build",
+               ".venv", "venv", ".vs", ".idea", ".gamelibrary_cache",
+               ".gamelist_cache", "opencode", "github"}
+# NB: never add a library folder name here (e.g. "game library") — the
+# library itself often lives at <drive>:\Game Library, and skipping it
+# makes a drive-root scan return nothing.
 
 
-def _collect_targets(root, depth, want):
+def _is_reparse(path, entry=None):
+    """True for symlinks / junctions / other reparse points (never follow)."""
+    try:
+        if entry is not None:
+            if entry.is_symlink():
+                return True
+            st = entry.stat(follow_symlinks=False)
+        else:
+            st = os.lstat(path)
+        return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+    except OSError:
+        return True
+
+
+def _collect_targets(root, depth, want, cancel=None, progress=None):
     """Find games under root, searching *depth* folder levels.
 
     depth=1: top level only. depth=2: + one level of subfolders, etc.
-    System folders (Windows, Program Files, ...) are never descended into.
+    System / dev / cache folders are never descended into; symlinks and
+    junctions are skipped so a drive scan cannot loop or leave the drive.
     """
     targets, seen = [], set()
+    scanned = [0]
 
     def _add(nm, full):
-        ap = os.path.abspath(full).lower()
+        ap = os.path.normcase(os.path.abspath(full))
         if ap not in seen:
             seen.add(ap)
             targets.append((nm, full))
 
     stack = [(root, max(1, depth))]
     while stack:
+        if cancel is not None and cancel.is_set():
+            break
         cur, d = stack.pop()
         try:
-            names = os.listdir(cur)
+            it = os.scandir(cur)
         except OSError:
             continue
-        for nm in names:
-            full = os.path.join(cur, nm)
-            try:
-                if os.path.isfile(full):
-                    if not nm.lower().endswith(SUPPORTED_EXTS):
-                        continue
-                    if (want and os.path.splitext(nm)[1].lower()
-                            .lstrip(".") not in want):
-                        continue
-                    _add(nm, full)
-                elif os.path.isdir(full):
-                    if nm.lower() in _SKIP_DIRS:
-                        continue
-                    if is_game_dir(full):
-                        if want and "folder" not in want:
+        with it:
+            for e in it:
+                if cancel is not None and cancel.is_set():
+                    break
+                try:
+                    nm = e.name
+                    low = nm.lower()
+                    if e.is_dir(follow_symlinks=False):
+                        if low in _SKIP_DIRS or low.startswith("."):
                             continue
-                        _add(nm, full)
-                        # nested games: a DLC/update folder living inside
-                        # its base folder (one level, no deeper)
-                        try:
-                            for _cn in os.listdir(full):
-                                _cf = os.path.join(full, _cn)
-                                if (os.path.isdir(_cf)
-                                        and _cn.lower() not in _SKIP_DIRS
-                                        and is_game_dir(_cf)):
-                                    _add(_cn, _cf)
-                        except OSError:
-                            pass
-                    elif d > 1:
-                        stack.append((full, d - 1))
-            except OSError:
-                continue
+                        if _is_reparse(e.path, e):
+                            continue
+                        scanned[0] += 1
+                        if progress and scanned[0] % 400 == 0:
+                            try:
+                                progress(scanned[0], 0, "Finding games…")
+                            except Exception:
+                                pass
+                        if is_game_dir(e.path):
+                            if not (want and "folder" not in want):
+                                _add(nm, e.path)
+                                # nested games: a DLC/update folder living
+                                # inside its base folder (one level only)
+                                try:
+                                    for _cn in os.listdir(e.path):
+                                        _cf = os.path.join(e.path, _cn)
+                                        if (os.path.isdir(_cf)
+                                                and _cn.lower() not in _SKIP_DIRS
+                                                and not _cn.startswith(".")
+                                                and is_game_dir(_cf)):
+                                            _add(_cn, _cf)
+                                except OSError:
+                                    pass
+                            elif d > 1 and want:
+                                # still look for inner pkg/image files when
+                                # folder entries themselves are filtered out
+                                stack.append((e.path, d - 1))
+                        elif d > 1:
+                            stack.append((e.path, d - 1))
+                    elif e.is_file(follow_symlinks=False):
+                        if _is_reparse(e.path, e):
+                            continue
+                        if not nm.lower().endswith(SUPPORTED_EXTS):
+                            continue
+                        if (want and os.path.splitext(nm)[1].lower()
+                                .lstrip(".") not in want):
+                            continue
+                        _add(nm, e.path)
+                except OSError:
+                    continue
     return targets
+
+
+_SPLIT_PART_RE = re.compile(r"^(?P<stem>.+?)_(?P<idx>\d+)\.pkg$", re.I)
+
+
+def _split_part_info(name):
+    m = _SPLIT_PART_RE.match(name or "")
+    if not m:
+        return None
+    return m.group("stem"), int(m.group("idx"))
+
+
+def group_split_targets(targets):
+    """Collapse sibling 'stem_N.pkg' parts into one logical target.
+
+    A 10-part PKG used to show up as 10 games, each with the full size.
+    Returns [(name, primary_path, parts_or_None)]; parts are ordered by
+    index and the primary path is the lowest part (normally _0.pkg).
+    """
+    out, groups = [], {}
+    for nm, full in targets:
+        base = os.path.basename(full)
+        info = _split_part_info(base) if base.lower().endswith(".pkg") else None
+        if not info:
+            out.append((nm, full, None))
+            continue
+        stem, idx = info
+        key = (os.path.normcase(os.path.dirname(os.path.abspath(full))),
+               stem.lower())
+        groups.setdefault(key, []).append((idx, full))
+    for parts in groups.values():
+        parts.sort(key=lambda x: (x[0], os.path.normcase(x[1])))
+        if len(parts) == 1:
+            fp = parts[0][1]
+            out.append((os.path.basename(fp), fp, None))
+        else:
+            fp = parts[0][1]
+            out.append((os.path.basename(fp), fp, [p for _, p in parts]))
+    return out
 
 
 def scan_folder(root, workers=8, progress=None, cache=None, save=True,
                 sort="size", fmts=None, farsi_only=False, depth=3,
-                fresh=False):
+                fresh=False, cancel=None):
     """Scan for games: supported files + app-folder dirs. Parallel + cached.
 
     root: one folder path, or a list of them (e.g. all drives).
     workers: parallel parses (I/O-bound, threads are fine).
-    progress(done, total, name): called from worker threads after each item.
+    progress(done, total, name): called from worker threads after each item;
+      total == 0 means the "finding games" phase.
     cache: shared dict (loads its own if None). save: persist cache at end.
     sort: key into SORTS (size / title / added).
     fmts: iterable of format tags to keep (pkg/exfat/ffpfsc/ffpkg/folder),
           or None for all.
     farsi_only: keep only items whose file/folder name contains 'Farsi'.
     depth: folder levels to search (1 = top level, 2 = + subfolders, ...).
-    fresh: ignore the disk cache and re-parse everything (dead entries
-      for deleted games are pruned from the cache file).
+    fresh: ignore the disk cache and re-parse everything.
+    cancel: optional threading.Event; scanning stops early when set.
+    Multi-part packages (stem_0.pkg, stem_1.pkg, ...) are returned as ONE
+    item with 'parts' and the summed size, never as N separate games.
     Returns (items, errors).
     """
     items, errors = [], []
@@ -574,19 +710,58 @@ def scan_folder(root, workers=8, progress=None, cache=None, save=True,
     roots = [root] if isinstance(root, str) else list(root)
     targets = []
     for _rt in roots:
+        if cancel is not None and cancel.is_set():
+            break
         if not _rt or not os.path.isdir(_rt):
             errors.append(f"{_rt}: folder not found")
             continue
-        targets.extend(_collect_targets(_rt, max(1, depth), want))
-    total = len(targets)
+        if progress:
+            try:
+                progress(0, 0, f"Finding games in {_rt}…")
+            except Exception:
+                pass
+        targets.extend(_collect_targets(_rt, max(1, depth), want,
+                                        cancel=cancel, progress=progress))
+    if progress and not (cancel is not None and cancel.is_set()):
+        try:
+            progress(0, 0, "Reading game info…")
+        except Exception:
+            pass
+    grouped = group_split_targets(targets)
+    total = len(grouped)
     if cache is None:
         cache = {} if fresh else _cache_load()
     done = [0]
     lock = _th.Lock()
 
-    def one(pair):
-        nm, full = pair
-        s = summarize(full, cache=cache)
+    def one(entry):
+        nm, full, parts = entry
+        if cancel is not None and cancel.is_set():
+            return nm, None
+        if parts:
+            total_sz, max_mt_ns, max_ct, stamp = 0, 0, 0.0, []
+            for pp in parts:
+                try:
+                    st = os.stat(_long_path(pp))
+                    total_sz += st.st_size
+                    max_mt_ns = max(max_mt_ns, st.st_mtime_ns)
+                    max_ct = max(max_ct, st.st_ctime)
+                    stamp.append(f"{st.st_size}:{st.st_mtime_ns}")
+                except OSError:
+                    stamp.append("?")
+            s = summarize(full, cache=cache,
+                          key_extra="split:" + ",".join(stamp))
+            if isinstance(s, dict) and "title" in s and "error" not in s:
+                s["path"] = full
+                s["parts"] = list(parts)
+                s["part_count"] = len(parts)
+                s["size"] = total_sz or s.get("size", 0)
+                s["size_str"] = fmt_size(s["size"])
+                if max_ct:
+                    s["ctime"] = max_ct
+                    s["mtime"] = max_mt_ns / 1e9
+        else:
+            s = summarize(full, cache=cache)
         with lock:
             done[0] += 1
             n = done[0]
@@ -598,7 +773,9 @@ def scan_folder(root, workers=8, progress=None, cache=None, save=True,
         return nm, s
 
     with _fut.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-        for nm, s in ex.map(one, targets):
+        for nm, s in ex.map(one, grouped):
+            if s is None:
+                continue
             if "error" in s and "title" not in s:
                 errors.append(f"{nm}: {s['error']}")
             elif farsi_only and not s.get("fa"):
@@ -607,7 +784,7 @@ def scan_folder(root, workers=8, progress=None, cache=None, save=True,
                 items.append(s)
     key_fn = SORTS.get(sort, SORTS["size"])[1]
     items.sort(key=key_fn)
-    if save:
+    if save and not (cancel is not None and cancel.is_set()):
         _cache_save(cache)
     return items, errors
 
@@ -695,6 +872,66 @@ def build_clean_name_from_item(it, parts=None):
         return ""
 
 
+DEFAULT_NAME_TEMPLATE = "{title} - {tid} - {vver} - {region}"
+NAME_TOKENS_HINT = "{title}  {tid}  {ver}  {vver}  {region}"
+
+
+def build_name_from_template(it, pattern=None, parts=None):
+    """Filename base rendered from a user pattern. Never raises.
+
+    Tokens: {title}, {tid}, {ver} ('1.02'), {vver} ('v1.02'), {region}.
+    parts: optional {title, tid, ver, region} bools — a False one blanks
+    its token (the old 'Include' ticks), whatever the pattern order is.
+    An empty token (or a '-' value) disappears together with the
+    separator / bracket that hosted it, so the default pattern degrades
+    cleanly for DLC dumps that have no region or version.
+    """
+    import re as _re
+    pat = str(pattern or "").strip() or DEFAULT_NAME_TEMPLATE
+    _pon = {"title": True, "tid": True, "ver": True, "region": True}
+    if parts:
+        try:
+            for _k in _pon:
+                if _k in parts:
+                    _pon[_k] = bool(parts[_k])
+        except Exception:
+            pass
+    try:
+        title = str(it.get("title") or "").strip()
+        title = "" if title == "-" else title
+        tid = str(it.get("title_id") or "").strip()
+        tid = "" if tid == "-" or tid == title else tid
+        ver = str(it.get("version") or "").strip()
+        if ver[:1].lower() == "v":
+            ver = ver[1:]
+        ver = "" if ver == "-" else normalize_version(ver)
+        region = str(it.get("region") or "").strip()
+        region = "" if region == "-" else _REGION_SHORT.get(region, region)
+        if not _pon["title"]:
+            title = ""
+        if not _pon["tid"]:
+            tid = ""
+        if not _pon["ver"]:
+            ver = ""
+        if not _pon["region"]:
+            region = ""
+        pat = _re.sub(r"[vV]\{ver\}", "{vver}", pat)
+        vals = {"title": title, "tid": tid, "ver": ver,
+                "vver": ("v" + ver) if ver else "", "region": region}
+        out = pat
+        for _k, _v in vals.items():
+            out = out.replace("{" + _k + "}", _v)
+        # a missing token must not leave '()' / '[]' / '{unknown}' behind
+        out = _re.sub(r"\(\s*\)|\[\s*\]", "", out)
+        out = _re.sub(r"\{[^{}]*\}", "", out)
+        # nor a run of separators ('Title -  -  - EU' -> 'Title - EU')
+        out = _re.sub(r"(?:\s*[-_|/]\s*){2,}", " - ", out)
+        out = _re.sub(r"\s{2,}", " ", out).strip(" -_|./\\")
+        return sanitize_filename_part(out)
+    except Exception:
+        return ""
+
+
 def _app_dir():
     """Folder the app lives in (exe dir when frozen, else script dir).
 
@@ -713,9 +950,12 @@ def _app_dir():
 
 def _log_path(prefix):
     import datetime as _dt
-    return os.path.join(
-        _app_dir(),
-        f"{prefix}_{_dt.datetime.now():%Y%m%d_%H%M%S}.log")
+    d = os.path.join(_user_data_dir(), "logs")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        d = _app_dir()
+    return os.path.join(d, f"{prefix}_{_dt.datetime.now():%Y%m%d_%H%M%S}.log")
 
 
 def default_batch_log():
@@ -748,7 +988,7 @@ def _organize_folder_name(group_items):
     # unparseable headers fall back to the filename as title, extension
     # included — never let a file extension leak into a folder name
     import re as _re
-    title = _re.sub(r"\.(pkg|exfat|ffpfsc|ffpkg)$", "", title, flags=_re.I)
+    title = _re.sub(r"\.(pkg|iso|exfat|ffpfsc|ffpkg)$", "", title, flags=_re.I)
     if tid and tid != "-" and tid != title:
         name = f"{title} - {tid}"
     else:
@@ -824,7 +1064,7 @@ def pkg_signature(path):
 SIG_LABEL = {"official": "Official PKG", "fpkg": "FPKG"}
 IMAGE_KIND = "Images"
 
-IMAGE_FMTS = ("exfat", "ffpfsc", "ffpkg", "folder")
+IMAGE_FMTS = ("iso", "exfat", "ffpfsc", "ffpkg", "folder")
 
 
 def is_official_pkg(it):
@@ -862,273 +1102,1100 @@ def is_official_pkg(it):
 
 
 def official_rename_repairs(dirs):
-    """Find provable official _0 renames under *dirs*.
+    """Find provable official-PKG name repairs under *dirs*.
 
-    Returns (pairs, notes): pairs = [(old, new)] safe to rename,
-    notes = human-readable lines for everything left alone.
-    A split set is broken when stem _1.. exist but _0 is missing and a
-    pretty-named .pkg in the same folder carries the same content ID
-    (read from its own PKG header, retail signature verified) with a
-    matching role: base stem <-> game header, -A..-V.. stem <-> patch
-    header. Anything unprovable is reported, never touched.
+    Returns (pairs, notes): pairs = [(old, new)] safe to rename (absolute
+    paths), notes = human-readable lines for everything left alone.
+
+    All parts of a split package must share one stem (<stem>_0.pkg …
+    <stem>_N.pkg) — the PS4 / PS5 installer rejects a split set whose parts
+    do not share the same stem. Repaired situations (each proven from the
+    folder + the file's own retail header where a header exists):
+
+    1. A pretty-renamed file carries the Content ID in its retail header
+       and a split set in the same folder is missing its _0 (the classic
+       "renamed _0.pkg back to a friendly name" case), or a lone full 4 GiB
+       chunk renamed to a friendly name.
+    2. A stray part <wrong-stem>_<N>.pkg (no _0 of its own) whose index N
+       is not used by any part of one official set in the folder: renamed
+       to <stem>_<N>.pkg. This is the "one of the middle/last parts was
+       renamed by hand" case — works for ANY part (not just _0) and for
+       several corrupted parts at once. If several official sets could own
+       the part, the stem with the longest common prefix wins, otherwise
+       it is reported as ambiguous and left alone.
+    3. A split-named _0 of a broken set (<wrong-stem>_0.pkg): its own
+       retail header proves which set it belongs to (Content ID, Title ID
+       and role), and it is renamed to <stem>_0.pkg.
+
+    Nothing unprovable is ever touched. Copy-suffixed names such as
+    "<stem>_4 - Copy.pkg" or "<stem>_4 (1).pkg" are treated like any other
+    stray part (the copy suffix is dropped when the name is repaired).
     """
     import re as _re
     pairs, notes = [], []
-    _seen_dirs = set()
+    seen_targets = set()
+
+    def _target_ok(newp):
+        k = os.path.normcase(os.path.abspath(newp))
+        return k not in seen_targets and not os.path.lexists(_long_path(newp))
+
+    _part_re = _re.compile(r"^(.*)_(\d+)(?:\s*-\s*Copy(?:\s*\(\d+\))?|\s*\(\d+\))?\.pkg$", _re.I)
+
+    def _common_prefix(a, b):
+        n = min(len(a), len(b))
+        i = 0
+        while i < n and a[i].lower() == b[i].lower():
+            i += 1
+        return i
+
+    def _pick_broken_set(cands, fname, role=None):
+        """Pick which broken set (missing _0) a renamed file belongs to.
+        Prefers role consistency, then the longest common prefix (>= 24
+        chars, strictly best); otherwise None (ambiguous -> left alone)."""
+        if not cands:
+            return None
+        if len(cands) == 1:
+            return cands[0]
+        if role is not None:
+            _by_role = [s for s in cands
+                        if bool(_re.search(r"-A\d+-V\d+$", s, _re.I)) == (role == "patch")]
+            if len(_by_role) == 1:
+                return _by_role[0]
+        scored = sorted(((_common_prefix(fname, s), s) for s in cands),
+                        key=lambda x: (x[0], x[1].lower()), reverse=True)
+        if scored[0][0] >= 24 and scored[0][0] > scored[1][0]:
+            return scored[0][1]
+        return None
+
+    seen_dirs = set()
     for _d in dirs or []:
         try:
             _ad = os.path.abspath(_d)
         except Exception:
             continue
-        if not _ad or _ad in _seen_dirs:
+        if not _ad or _ad in seen_dirs:
             continue
-        _seen_dirs.add(_ad)
+        seen_dirs.add(_ad)
         if not os.path.isdir(_ad):
             continue
         try:
-            _files = [f for f in os.listdir(_ad)
-                      if f.lower().endswith(".pkg")]
+            _files = sorted(f for f in os.listdir(_ad)
+                            if f.lower().endswith(".pkg")
+                            and os.path.isfile(_long_path(os.path.join(_ad, f))))
         except OSError:
             continue
-        _stems, _singles = {}, []
+        # stem -> {index: filename}; singles = non split-named files
+        parts, singles = {}, []
         for _fn in _files:
-            _m = _re.match(r"^(.*)_(\d+)\.pkg$", _fn, _re.I)
+            _m = _part_re.match(_fn)
             if _m:
                 try:
-                    _stems.setdefault(_m.group(1), []).append(
-                        int(_m.group(2)))
+                    _idx = int(_m.group(2))
                 except Exception:
-                    pass
+                    continue
+                parts.setdefault(_m.group(1), {})[_idx] = _fn
             elif not _re.search(r"-A\d+-V\d+", _fn, _re.I):
                 # full-descriptor singles (updates, -DP deltas) already
                 # carry original names — only pretty names are suspects
-                _singles.append(_fn)
-        _missing = {s: sorted(ns) for s, ns in _stems.items()
-                    if 0 not in ns}
-        if not _missing or not _singles:
-            continue
-        for _fn in sorted(_singles):
-            _p = os.path.join(_ad, _fn)
+                singles.append(_fn)
+
+        _sig_cache = {}
+
+        def _sig(fn):
+            if fn not in _sig_cache:
+                try:
+                    _sig_cache[fn] = pkg_signature(os.path.join(_ad, fn))
+                except Exception:
+                    _sig_cache[fn] = ""
+            return _sig_cache[fn]
+
+        def _read_meta(fn):
+            """Header facts of a single (complete) package file: (sig, cid, tid, role)."""
             try:
+                _p = os.path.join(_ad, fn)
                 _r = parse_pkg(_p)
-                _rows = dict(_r.get("rows", [])) \
-                    if isinstance(_r, dict) else {}
-                _cid = ((_rows.get("Content ID", "") or "").strip())
-                _tid = ((_rows.get("Title ID", "") or "").strip())
-                _role = norm_ptype(_rows.get("Type", ""))
-                _sig = pkg_signature(_p)
+                _rows = dict(_r.get("rows", [])) if isinstance(_r, dict) else {}
+                return (_sig(fn),
+                        (_rows.get("Content ID", "") or "").strip(),
+                        (_rows.get("Title ID", "") or "").strip(),
+                        norm_ptype(_rows.get("Type", "")))
             except Exception:
-                notes.append("%s: unreadable, left alone" % _fn)
+                return ("", "", "", "")
+
+        planned = {}            # (stem, idx) -> source filename planned to move there
+        used_src = set()        # source filenames already planned for a rename
+        missing = {s: sorted(ns) for s, ns in parts.items() if 0 not in ns}
+
+        # ---------- 1) pretty-renamed files that are really a missing _0 ----------
+        for _fn in sorted(singles):
+            if _fn in used_src:
                 continue
-            if _sig != "official" or not _cid or not _tid:
+            _sigv, _cid, _tid, _role = _read_meta(_fn)
+            if _sigv != "official" or not _cid or not _tid:
+                if _sigv == "":
+                    notes.append("%s: unreadable, left alone" % _fn)
                 continue
             _cands = []
-            for _stem in _missing:
-                if _tid not in _stem or not _stem.startswith(_cid):
-                    continue
-                _want_patch = bool(_re.search(r"-A\d+-V\d+$", _stem,
-                                              _re.I))
-                if (_role == "patch") != _want_patch:
+            for _stem in missing:
+                _su = _stem.upper()
+                if _tid.upper() not in _su or not _su.startswith(_cid.upper()):
                     continue
                 _cands.append(_stem)
-            if len(_cands) != 1:
+            _chosen = _pick_broken_set(_cands, _fn, _role)
+            if _chosen is None:
                 if not _cands and _role == "game":
-                    # lone full-chunk base _0 (its set was never
-                    # downloaded): retail always names the first/only
-                    # chunk <content-id>_0.pkg, proven by header + size
+                    # lone full-chunk base _0 (its set was never downloaded):
+                    # retail always names the first/only chunk
+                    # <content-id>_0.pkg, proven by header + size
                     try:
-                        _sz = os.path.getsize(_p)
+                        _sz = os.path.getsize(_long_path(os.path.join(_ad, _fn)))
                     except OSError:
                         _sz = -1
                     if _sz == 4294967296:
                         _new = os.path.join(_ad, _cid + "_0.pkg")
-                        if not os.path.lexists(_new):
-                            pairs.append((_p, _new))
+                        if _target_ok(_new):
+                            pairs.append((os.path.join(_ad, _fn), _new))
+                            seen_targets.add(os.path.normcase(os.path.abspath(_new)))
+                            used_src.add(_fn)
                             continue
-                notes.append(
-                    "%s: %s, left alone"
-                    % (_fn, "no matching set" if not _cands
-                       else "ambiguous (%d sets)" % len(_cands)))
+                notes.append("%s: %s, left alone"
+                             % (_fn, "no matching set" if not _cands
+                                else "ambiguous (%d sets)" % len(_cands)))
                 continue
-            _new = os.path.join(_ad, _cands[0] + "_0.pkg")
-            if os.path.lexists(_new):
+            _stem = _chosen
+            _new = os.path.join(_ad, _stem + "_0.pkg")
+            if not _target_ok(_new):
                 notes.append("%s: target exists, left alone" % _fn)
                 continue
-            pairs.append((_p, _new))
-            del _missing[_cands[0]]
+            pairs.append((os.path.join(_ad, _fn), _new))
+            seen_targets.add(os.path.normcase(os.path.abspath(_new)))
+            used_src.add(_fn)
+            planned[(_stem, 0)] = _fn
+            del missing[_stem]
+
+        # ---------- 2) split-named _0 of a broken set (e.g. wrongstem_0.pkg) ----------
+        for _tstem, _tp in list(parts.items()):
+            if set(_tp.keys()) != {0} or _tstem in missing:
+                continue
+            _fn = _tp[0]
+            if _fn in used_src:
+                continue
+            _sigv, _cid, _tid, _role = _read_meta(_fn)
+            if _sigv != "official" or not _cid or not _tid:
+                continue
+            _cands = []
+            for _stem in missing:
+                if _stem == _tstem:
+                    continue
+                _su = _stem.upper()
+                if _tid.upper() not in _su or not _su.startswith(_cid.upper()):
+                    continue
+                _cands.append(_stem)
+            _chosen = _pick_broken_set(_cands, _fn, _role)
+            if _chosen is not None:
+                _stem = _chosen
+                _new = os.path.join(_ad, _stem + "_0.pkg")
+                if _target_ok(_new):
+                    pairs.append((os.path.join(_ad, _fn), _new))
+                    seen_targets.add(os.path.normcase(os.path.abspath(_new)))
+                    used_src.add(_fn)
+                    planned[(_stem, 0)] = _fn
+                    del missing[_stem]
+                    del parts[_tstem]
+                else:
+                    notes.append("%s: target exists, left alone" % _fn)
+            elif len(_cands) > 1:
+                notes.append("%s: matches %d broken sets, left alone"
+                             % (_fn, len(_cands)))
+
+        # ---------- 3) stray parts whose stem differs from their official set ----------
+        def _has(stem, idx):
+            return idx in parts.get(stem, {}) or (stem, idx) in planned
+
+        def _fn_for(stem, idx):
+            return parts.get(stem, {}).get(idx) or planned.get((stem, idx))
+
+        def _is_official_set(stem):
+            fn0 = _fn_for(stem, 0)
+            return bool(fn0) and _sig(fn0) == "official"
+
+        official_sets = [s for s in parts if _is_official_set(s)]
+        strays = []
+        for _tstem, _tp in parts.items():
+            if 0 in _tp:
+                continue
+            if any(st == _tstem for (st, _i) in planned):
+                continue
+            if all(fn in used_src for fn in _tp.values()):
+                continue
+            strays.append(_tstem)
+
+        for _tstem in sorted(strays, key=str.lower):
+            _tp = parts[_tstem]
+            _tidx = sorted(_tp.keys())
+            if any(_tp[k] in used_src for k in _tidx):
+                continue
+            # a stray part can only fill a gap inside an official set, or be the
+            # next part right after its last part (k <= max_index + 1); indices
+            # already owned by a set make that set ineligible
+            _cands = []
+            for _s in official_sets:
+                _used_idx = set(parts.get(_s, {}).keys()) | {i for (st, i) in planned if st == _s}
+                if not _used_idx:
+                    continue
+                _mx = max(_used_idx)
+                if any((k in _used_idx) or (k > _mx + 1) for k in _tidx):
+                    continue
+                _cands.append(_s)
+            if not _cands:
+                notes.append("%s: part(s) %s do not fill a gap in an official set, left alone"
+                             % (_tstem, ",".join("_%d" % k for k in _tidx)))
+                continue
+            chosen = None
+            if len(_cands) == 1:
+                chosen = _cands[0]
+            else:
+                _scored = sorted(((_common_prefix(_tstem, s), s) for s in _cands),
+                                 reverse=True)
+                if _scored[0][0] >= 24 and (_scored[0][0] > _scored[1][0]):
+                    chosen = _scored[0][1]
+            if chosen is None:
+                notes.append("%s: part(s) %s match %d official sets, left alone"
+                             % (_tstem, ",".join("_%d" % k for k in _tidx), len(_cands)))
+                continue
+            # plan every part of the stray stem; skip (with a note) any blocked target
+            _todo = []
+            for k in _tidx:
+                _new = os.path.join(_ad, "%s_%d.pkg" % (chosen, k))
+                if not _target_ok(_new):
+                    notes.append("%s: target exists, left alone" % _tp[k])
+                    continue
+                _todo.append((k, _new))
+            for k, _new in _todo:
+                _fn = _tp[k]
+                pairs.append((os.path.join(_ad, _fn), _new))
+                seen_targets.add(os.path.normcase(os.path.abspath(_new)))
+                used_src.add(_fn)
+                planned[(chosen, k)] = _fn
     return pairs, notes
 
 
-def _organize_fmt_dir(fmt):
-    """Image-level subfolder for non-pkg formats ('' for pkg/unknown)."""
-    _f = (fmt or "").lower()
-    if _f in IMAGE_FMTS:
-        return _f.upper()
+# ---------------- organize layouts: generic presets, official != fpkg ----------------
+# A "kind" bucket always separates retail Official PKG from FPKG and keeps
+# image formats in their own folders:
+#   Official PKG · FPKG · ISO · exFAT · FFPFSC · FFPKG · App Folder
+# Every built-in preset and every custom pattern carries {kind}, so an official
+# package can never land in the same folder as an FPKG (or an image).
+ORGANIZE_PRESETS = (
+    ("per_game", "Per Game"),
+    ("by_kind", "By Kind"),
+    ("by_type", "By Type"),
+    ("shelf", "A-Z Shelf"),
+    ("flat", "Flat by Console"),
+    ("custom", "Custom Pattern"),
+)
+ORGANIZE_PRESET_IDS = tuple(p[0] for p in ORGANIZE_PRESETS)
+DEFAULT_ORGANIZE_PRESET = "per_game"
+DEFAULT_LIBRARY_FOLDER = "Game Library"
+ORGANIZE_PRESET_PATTERNS = {
+    "per_game": "{console}/{game}/{kind}",
+    "by_kind": "{console}/{kind}/{game}",
+    "by_type": "{console}/{type}/{kind}",
+    "shelf": "{console}/{letter}/{game}/{kind}",
+}
+ORGANIZE_TOKENS = (
+    ("console", "PS5 / PS4 / PS3"),
+    ("kind", "Official PKG / FPKG / ISO / exFAT / FFPFSC / FFPKG / App Folder"),
+    ("format", "PKG / ISO / exFAT / FFPFSC / FFPKG / App Folder"),
+    ("type", "Games / Updates / DLC"),
+    ("game", "Game folder - Title - TID"),
+    ("letter", "A-Z or #"),
+    ("region", "US / EU / JP / AS / Other"),
+    ("title", "Game title"),
+    ("tid", "Title ID"),
+)
+_FORMAT_KIND = {
+    "iso": "ISO", "exfat": "exFAT", "ffpfsc": "FFPFSC",
+    "ffpkg": "FFPKG", "folder": "App Folder",
+}
+
+
+def normalize_organize_preset(mode):
+    """Map a preset id (or an old split/per_game value) to a preset id."""
+    m = str(mode or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if m in ORGANIZE_PRESET_IDS:
+        return m
+    if m in ("split", "standard", "by_format", "format"):
+        return "by_kind"
+    if m in ("pergame",):
+        return "per_game"
+    if m in ("alphabet", "alphabetical", "az", "a_z"):
+        return "shelf"
+    if m in ("by_console", "console", "flat_by_console"):
+        return "flat"
+    if m in ("custom_pattern", "pattern"):
+        return "custom"
+    return DEFAULT_ORGANIZE_PRESET
+
+
+def normalize_library_folder(name):
+    """Folder-safe top-level library folder name (never a path)."""
+    s = str(name if name is not None else "").strip()
+    s = sanitize_filename_part(s, limit=80)
+    if not s or s in (".", ".."):
+        return DEFAULT_LIBRARY_FOLDER
+    return s
+
+
+def organize_kind(it):
+    """Bucket that separates Official PKG from FPKG and images by format."""
+    fmt = str((it or {}).get("fmt") or "").strip().lower()
+    if fmt in _FORMAT_KIND:
+        return _FORMAT_KIND[fmt]
+    sig = str((it or {}).get("sig") or "").strip().lower()
+    if sig == "official":
+        return "Official PKG"
+    return "FPKG"
+
+
+def normalize_organize_pattern(pattern):
+    """Validate/normalize a custom folder pattern. Returns (clean, error).
+
+    Segments are separated by '/', e.g. '{console}/{game}/{kind}'.
+    Every custom pattern MUST contain {kind} so official PKGs can never be
+    mixed with FPKG (or images) in one folder.
+    """
+    import re as _re
+    raw = str(pattern or "").strip().replace("\\", "/")
+    if not raw:
+        return "", "Pattern is empty. Example: {console}/{game}/{kind}"
+    if len(raw) > 200:
+        return "", "Pattern is too long (max 200 characters)."
+    allowed = {k for k, _ in ORGANIZE_TOKENS}
+    unknown = sorted({t.strip().lower() for t in _re.findall(r"\{([^{}]*)\}", raw)
+                      if t.strip().lower() not in allowed})
+    if unknown:
+        return "", "Unknown token(s): " + ", ".join("{%s}" % x for x in unknown)
+    stripped = _re.sub(r"\{[^{}]*\}", "", raw)
+    if "{" in stripped or "}" in stripped:
+        return "", "Unbalanced braces in pattern."
+    segs = [s.strip() for s in raw.split("/") if s.strip()]
+    if not segs:
+        return "", "Pattern is empty. Example: {console}/{game}/{kind}"
+    if len(segs) > 8:
+        return "", "Pattern has too many levels (max 8)."
+    fixed = []
+    for s in segs:
+        fixed.append(_re.sub(
+            r"\{([^{}]*)\}",
+            lambda m: "{" + m.group(1).strip().lower() + "}", s))
+    clean = "/".join(fixed)
+    if "{kind}" not in clean:
+        return "", ("The pattern must contain {kind} - it keeps Official PKG "
+                    "separate from FPKG.")
+    return clean, ""
+
+
+def organize_layout_spec(mode="per_game", pattern=None, folder_name=None):
+    """Resolve a preset id + optional custom pattern + library folder name."""
+    preset = normalize_organize_preset(mode)
+    if preset == "custom":
+        pat, err = normalize_organize_pattern(pattern)
+        if err:
+            raise ValueError(err)
+    elif preset == "flat":
+        pat = "{console}/{kind}"
+    else:
+        pat = ORGANIZE_PRESET_PATTERNS[preset]
+    return {"preset": preset, "pattern": pat,
+            "folder_name": normalize_library_folder(folder_name)}
+
+
+def _organize_token_value(it, token, kind, game_name):
+    if token == "console":
+        return console_of(it).upper()
+    if token == "kind":
+        return kind
+    if token == "format":
+        fmt = str(it.get("fmt") or "").lower()
+        return "PKG" if fmt == "pkg" else kind
+    if token == "type":
+        return {"patch": "Updates", "dlc": "DLC"}.get(ptype_of(it), "Games")
+    if token == "game":
+        return game_name
+    if token == "letter":
+        c = (game_name or "?")[:1].upper()
+        return c if "A" <= c <= "Z" else "#"
+    if token == "region":
+        r = str(it.get("region") or "").strip()
+        if not r or r == "-":
+            return "Other"
+        return sanitize_filename_part(_REGION_SHORT.get(r, r), limit=24) or "Other"
+    if token == "title":
+        t = str(it.get("title") or "").strip()
+        t = "" if t == "-" else t
+        return sanitize_filename_part(t, limit=80) or "Unknown"
+    if token == "tid":
+        t = str(it.get("title_id") or "").strip()
+        t = "" if t == "-" else t
+        return sanitize_filename_part(t, limit=32) or "Unknown"
     return ""
 
 
-def organize_by_game(items, dest_root, folder_name="Game Library",
-                     progress=None):
-    """Move scanned games into dest_root/<folder_name>/ folders.
+def _organize_resolve_pattern(pattern, it, kind, game_name):
+    import re as _re
+    segs = []
+    for raw in str(pattern or "").split("/"):
+        s = raw.strip()
+        if not s:
+            continue
+        out = _re.sub(
+            r"\{([^{}]+)\}",
+            lambda m: _organize_token_value(it, m.group(1).strip().lower(),
+                                           kind, game_name), s)
+        out = sanitize_filename_part(out, limit=120)
+        if out:
+            segs.append(out)
+    return segs
 
-    Layout (mirrors the I: drive standard), console first:
-      PS4|PS5/FPKG/ flat (base+update together), DLC -> FPKG/DLC/<Game>/
-      PS4|PS5/Images/ flat, DLC -> Images/DLC/<Game>/
-      PS4|PS5/Official PKG/<Game>/ (base+update together), DLC -> <Game>/DLC/
-    Groups base + DLC + updates by title ID (fallback: title).
-    Handles Windows long paths (\\\\?\\) and nested sources (a DLC
-    folder inside its base folder rides along with the parent).
-    Never raises on a single item: collisions / missing files are
-    collected into skipped. Updates item['path'] in place.
-    Returns (moved, skipped) as [(old, new)] / [(old, reason)].
+
+def _organize_dest_dir(it, base_root, spec, unique_fn):
+    """Exact target folder for one item under a layout spec. Pure: never
+    touches the disk. *spec* comes from organize_layout_spec()."""
+    kind = organize_kind(it)
+    cons = console_of(it).upper()
+    key = _organize_group_key(it)
+    game = unique_fn((cons,), key)
+    preset = spec.get("preset") or DEFAULT_ORGANIZE_PRESET
+    if preset == "flat":
+        return os.path.join(base_root, cons, kind)
+    pattern = spec.get("pattern") or ""
+    segs = _organize_resolve_pattern(pattern, it, kind, game)
+    has_type = "{type}" in pattern
+    has_game = "{game}" in pattern
+    if has_type:
+        # explicit Games / Updates / DLC folders from the {type} token;
+        # DLC without {game} is still grouped under its game folder
+        if ptype_of(it) == "dlc" and not has_game:
+            segs.append(game)
+    else:
+        # base files sit directly in the leaf; updates / DLC get subfolders
+        pt = ptype_of(it)
+        if pt == "patch":
+            segs.append("Updates")
+        elif pt == "dlc":
+            segs.append("DLC")
+            if not has_game:
+                segs.append(game)
+    return os.path.join(base_root, *segs) if segs else base_root
+
+
+def organize_plan(items, dest_root, folder_name="Game Library", mode="per_game",
+                  pattern=None):
+    """Dry-run organizer: computes EVERY folder and file move and touches
+    nothing on disk.
+
+    Generic presets (official PKG and FPKG are ALWAYS separated by {kind};
+    images/app folders use their own kind bucket ISO / exFAT / FFPFSC /
+    FFPKG / App Folder):
+      per_game  PS3|PS4|PS5/<Game>/<Kind>/  base files; Updates/ and DLC/ inside
+      by_kind   PS3|PS4|PS5/<Kind>/<Game>/  base files; Updates/ and DLC/ inside
+      by_type   PS3|PS4|PS5/Games|Updates/<Kind>/  flat;
+                DLC -> PS3|PS4|PS5/DLC/<Kind>/<Game>/
+      shelf     PS3|PS4|PS5/<Letter>/<Game>/<Kind>/  + Updates/ and DLC/
+      flat      PS3|PS4|PS5/<Kind>/  every file flat
+      custom    any pattern containing {kind}, e.g. '{console}/{game}/{kind}'.
+                With {type}: Games/Updates/DLC folders at {type}; DLC without
+                {game} is grouped under <Game>. Without {type}: base files in
+                the leaf, updates -> Updates/, DLC -> DLC/[<Game>/].
+    folder_name: top-level folder under dest_root (default 'Game Library').
+    mode may also be an old value: 'split' maps to by_kind, 'per_game' stays.
+
+    The plan reports, per item:
+      status: ready | same (already organized) | conflict | missing
+      reason: human-readable explanation for anything not ready
+      target_dir, moves: [(source, destination)] for every file/part,
+      group: destination game folder name, files, size.
+
+    Conflict rules (nothing is moved for a conflicting item):
+      * target already exists (file or folder)
+      * two selected items would land on the same file name
+      * a split part is missing on disk
+      * destination is on another drive than the source
+      * a folder item contains an item that cannot be moved (so nothing
+        silently rides along with a parent folder move).
     """
-    import shutil
-    moved, skipped = [], []
-    if not items:
-        return moved, skipped
-    base_root = os.path.join(dest_root, folder_name)
-    try:
-        os.makedirs(_long_path(base_root), exist_ok=True)
-    except Exception as e:
-        return moved, [((it.get("path") or ""), str(e)) for it in items]
+    spec = organize_layout_spec(mode, pattern=pattern, folder_name=folder_name)
+    mode = spec["preset"]
+    folder_name = spec["folder_name"]
+    dest_root = os.path.abspath(dest_root) if dest_root else ""
+    base_root = os.path.join(dest_root, folder_name) if dest_root else folder_name
+    drv = os.path.splitdrive(base_root)[0].upper() if base_root else ""
+    items = [it for it in (items or []) if isinstance(it, dict)]
     groups = {}
     for it in items:
         groups.setdefault(_organize_group_key(it), []).append(it)
-    # unique subfolder names (two different games could sanitize equal)
-    total = len(items)
-    done = [0]
-    # deepest paths first: a DLC folder nested inside its base folder
-    # must be processed before the parent moves away beneath it
-    flat = sorted(items,
-                  key=lambda it: len(os.path.abspath(
-                      it.get("path") or "").split(os.sep)),
-                  reverse=True)
-    # game folder name per group (dedup happens per kind at move time)
     group_dir = {}
-    for key in sorted(groups, key=lambda k: _organize_folder_name(
-            groups[k]).lower()):
+    for key in sorted(groups, key=lambda k: _organize_folder_name(groups[k]).lower()):
         group_dir[key] = _organize_folder_name(groups[key])
     used_kind = {}
-    # old dir -> new dir for already-moved parents (nested ride-along)
-    moved_dirs = {}
-    for it in flat:
+
+    def _unique(scope, key):
+        gk = (scope, key)
+        if gk in used_kind:
+            return used_kind[gk]
+        want, i = group_dir.get(key, "Unknown Game"), 2
+        taken = {nm.lower() for (sc, _k2), nm in used_kind.items()
+                 if sc == scope}
+        gname = want
+        while gname.lower() in taken:
+            gname = f"{want} ({i})"
+            i += 1
+        used_kind[gk] = gname
+        return gname
+
+    # deepest paths first: a DLC/update folder nested inside a base folder is
+    # planned (and later moved) before its parent folder moves away
+    ordered = sorted(items, key=lambda it: (
+        len(os.path.abspath(it.get("path") or "").split(os.sep)),
+        (it.get("path") or "").lower()), reverse=True)
+    entries, seen_src, planned_dst = [], set(), {}
+    for it in ordered:
         old = it.get("path") or ""
-        done[0] += 1
-        if progress:
-            try:
-                progress(done[0], total,
-                         os.path.basename(old.rstrip("/\\")))
-            except Exception:
-                pass
-        # nested inside an already-moved parent? just re-point the path
-        _relocated = False
-        try:
-            _old_abs = os.path.abspath(old)
-            for _po, _pn in moved_dirs.items():
-                if _old_abs.startswith(_po + os.sep):
-                    it["path"] = _pn + _old_abs[len(_po):]
-                    moved.append((old, it["path"]))
-                    _relocated = True
-                    break
-        except Exception:
-            pass
-        if _relocated:
-            continue
-        if not old or not os.path.lexists(_long_path(old)):
-            skipped.append((old, "file not found"))
-            continue
         key = _organize_group_key(it)
-        _parts = [base_root]
-        _img = _organize_fmt_dir(it.get("fmt"))
-        _is_dlc = (it.get("ptype") or "") == "dlc"
-        _cons = console_of(it).upper()  # PS3 / PS4 / PS5
-        # game folder name, unique per (kind, group)
-        _want = group_dir.get(key, "Unknown Game")
-        def _unique_gname(_kind_tuple):
-            _gk = (_kind_tuple, key)
-            if _gk in used_kind:
-                return used_kind[_gk]
-            _gname, _i = _want, 2
-            _taken = {_nm.lower() for (_kk, _kkey), _nm
-                      in used_kind.items() if _kk == _kind_tuple}
-            while _gname.lower() in _taken:
-                _gname = f"{_want} ({_i})"
-                _i += 1
-            used_kind[_gk] = _gname
-            return _gname
-        if _img:
-            # PSx/Images/: base files flat, DLC -> Images/DLC/<Game>/
-            if _is_dlc:
-                _gname = _unique_gname((_cons, IMAGE_KIND))
-                target_dir = os.path.join(base_root, _cons,
-                                          IMAGE_KIND, "DLC", _gname)
-            else:
-                target_dir = os.path.join(base_root, _cons,
-                                          IMAGE_KIND)
-        else:
-            _sig = it.get("sig") or (pkg_signature(old)
-                                     if os.path.isfile(_long_path(old)) else "")
-            if _sig:
-                it["sig"] = _sig
-            if _sig == "official":
-                # PSx/Official PKG/<Game>/ (base+update together),
-                # DLC -> <Game>/DLC/
-                _kind = (SIG_LABEL.get("official"),)
-                _gname = _unique_gname((_cons,) + _kind)
-                if _is_dlc:
-                    target_dir = os.path.join(base_root, _cons,
-                                              _kind[0], _gname, "DLC")
-                else:
-                    target_dir = os.path.join(base_root, _cons,
-                                              _kind[0], _gname)
-            else:
-                # PSx/FPKG/: base+update flat, DLC -> FPKG/DLC/<Game>/
-                if _sig and _sig != "fpkg":
-                    it["sig"] = "fpkg"
-                _kind = (SIG_LABEL.get("fpkg"),)
-                _gname = _unique_gname((_cons,) + _kind)
-                if _is_dlc:
-                    target_dir = os.path.join(base_root, _cons,
-                                              _kind[0], "DLC", _gname)
-                else:
-                    target_dir = os.path.join(base_root, _cons,
-                                              _kind[0])
-        try:
-            os.makedirs(_long_path(target_dir), exist_ok=True)
-        except Exception as e:
-            skipped.append((old, str(e)))
-            continue
-        # already inside its own target dir -> skip
-        try:
-            if os.path.normcase(os.path.abspath(
-                    os.path.dirname(old.rstrip("/\\")))) == os.path.normcase(
-                    os.path.abspath(target_dir)):
-                skipped.append((old, "already organized"))
+        e = {"path": old, "title": it.get("title") or "-",
+             "title_id": it.get("title_id") or "-",
+             "console": console_of(it), "ptype": ptype_of(it),
+             "fmt": (it.get("fmt") or "?").lower(),
+             "sig": it.get("sig") or "", "size": int(it.get("size") or 0),
+             "status": "ready", "reason": "", "target_dir": "", "moves": [],
+             "files": 0, "group": group_dir.get(key, "Unknown Game")}
+        entries.append(e)
+        ns = os.path.normcase(os.path.abspath(old)) if old else ""
+        if ns:
+            if ns in seen_src:
+                e["status"] = "missing"
+                e["reason"] = "duplicate entry in selection"
                 continue
-        except Exception:
-            pass
-        new = os.path.join(target_dir, os.path.basename(old.rstrip("/\\")))
-        if os.path.normcase(os.path.abspath(old)) == os.path.normcase(
-                os.path.abspath(new)):
-            skipped.append((old, "already organized"))
+            seen_src.add(ns)
+        if not old or not os.path.lexists(_long_path(old)):
+            e["status"] = "missing"
+            e["reason"] = "file not found"
             continue
-        if os.path.lexists(_long_path(new)):
-            skipped.append((old, "target exists: "
-                            + os.path.basename(new)))
-            continue
-        try:
-            shutil.move(_long_path(old), _long_path(new))
-        except Exception as e:
-            skipped.append((old, str(e)))
-            continue
-        moved.append((old, new))
-        it["path"] = new
-        if os.path.isdir(_long_path(new)):
+        if drv:
+            sd = os.path.splitdrive(os.path.abspath(old))[0].upper()
+            if sd and sd != drv:
+                e["status"] = "conflict"
+                e["reason"] = f"source is on another drive ({sd})"
+                continue
+        # signature detection (same rule as before; cached on the item)
+        if (e["fmt"] not in IMAGE_FMTS) and not e["sig"] and os.path.isfile(_long_path(old)):
             try:
-                moved_dirs[os.path.abspath(old)] = os.path.abspath(new)
+                e["sig"] = pkg_signature(old) or ""
+            except Exception:
+                e["sig"] = ""
+        probe = dict(it)
+        probe["sig"] = e["sig"]
+        e["kind"] = organize_kind(probe)
+        target_dir = _organize_dest_dir(probe, base_root, spec, _unique)
+        e["target_dir"] = target_dir
+        srcs = list(it.get("parts") or [old])
+        e["files"] = len(srcs)
+        missing_parts = [sp for sp in srcs if not os.path.lexists(_long_path(sp))]
+        if missing_parts:
+            e["status"] = "missing"
+            e["reason"] = (("part not found: " if len(srcs) > 1 else "file not found: ")
+                           + os.path.basename(missing_parts[0]))
+            continue
+        if os.path.lexists(_long_path(target_dir)) and not os.path.isdir(_long_path(target_dir)):
+            e["status"] = "conflict"
+            e["reason"] = "target folder path is a file"
+            continue
+        moves, conflict, same_dir = [], "", True
+        for sp in srcs:
+            np = os.path.join(target_dir, os.path.basename(sp.rstrip("/\\")))
+            if os.path.normcase(os.path.abspath(sp)) == os.path.normcase(os.path.abspath(np)):
+                continue
+            same_dir = False
+            nd = os.path.normcase(os.path.abspath(np))
+            if nd in planned_dst:
+                conflict = "another selected item also targets " + os.path.basename(np)
+                break
+            if os.path.lexists(_long_path(np)):
+                conflict = "target exists: " + os.path.basename(np)
+                break
+            moves.append((sp, np))
+        if conflict:
+            e["status"] = "conflict"
+            e["reason"] = conflict
+            continue
+        if same_dir or not moves:
+            e["status"] = "same"
+            e["reason"] = "already organized"
+            continue
+        for sp, np in moves:
+            planned_dst[os.path.normcase(os.path.abspath(np))] = sp
+        e["moves"] = moves
+
+    # ---- nested sources: a folder move must never drag a blocked item along ----
+    for _pass in range(8):
+        changed = False
+        folders = [(e, os.path.normcase(os.path.abspath(e["path"])))
+                   for e in entries
+                   if e["path"] and os.path.isdir(_long_path(e["path"]))]
+        # 1) a ready folder must not contain an item that is not being moved
+        for de, dn in folders:
+            if de["status"] != "ready":
+                continue
+            for e in entries:
+                if e is de or not e["path"] or e["status"] == "ready":
+                    continue
+                np = os.path.normcase(os.path.abspath(e["path"]))
+                if np.startswith(dn + os.sep):
+                    de["status"] = "conflict"
+                    de["reason"] = ("contains an item that cannot be moved: %s (%s)"
+                                    % (os.path.basename(e["path"]),
+                                       e["reason"] or e["status"]))
+                    changed = True
+                    break
+        # 2) ready items inside a blocked folder are blocked as well
+        blocked = [(e, os.path.normcase(os.path.abspath(e["path"])))
+                   for e in entries
+                   if e["status"] == "conflict" and e["path"]
+                   and os.path.isdir(_long_path(e["path"]))]
+        for e in entries:
+            if e["status"] != "ready" or not e["path"]:
+                continue
+            np = os.path.normcase(os.path.abspath(e["path"]))
+            for _be, bn in blocked:
+                if np.startswith(bn + os.sep):
+                    e["status"] = "conflict"
+                    e["reason"] = "inside a folder that cannot be moved"
+                    changed = True
+                    break
+        if not changed:
+            break
+
+    ready = [e for e in entries if e["status"] == "ready"]
+    summary = {
+        "total": len(entries),
+        "ready": len(ready),
+        "same": sum(1 for e in entries if e["status"] == "same"),
+        "conflict": sum(1 for e in entries if e["status"] == "conflict"),
+        "missing": sum(1 for e in entries if e["status"] == "missing"),
+        "files": sum(len(e["moves"]) for e in ready),
+        "bytes": sum(e["size"] for e in ready),
+        "groups": len({e["target_dir"] for e in ready}),
+        "base_root": base_root,
+    }
+    return {"dest_root": dest_root, "base_root": base_root,
+            "folder_name": folder_name, "mode": mode,
+            "pattern": spec["pattern"],
+            "items": entries, "summary": summary}
+
+
+def organize_execute(plan, log_path=None, progress=None):
+    """Execute a dry-run organize_plan() result with safety rails:
+
+    * write-ahead log: the log file is written and fsync'd BEFORE the first
+      move; if the process dies mid-run the log still lists every planned
+      move, and revert only restores files that really moved. After a clean
+      run the log is rewritten atomically with only the moves that happened.
+    * never overwrites: the destination is re-checked right before each
+      rename (os.rename fails instead of replacing an existing file).
+    * per-item atomicity: every part of a split package (or a folder item) is
+      moved together; if any part fails or fails verification (missing file /
+      size mismatch), the parts already moved are renamed back and the item
+      is reported as failed — no half-moved game is ever left behind.
+    * verification: destination must exist after the move and a file's size
+      must equal its pre-move size.
+    * same-volume only: moves use os.rename; anything that would need a copy
+      is refused (never deletes a source).
+
+    Returns a JSON-friendly result dict (moves, updates, skipped, failed, log).
+    """
+    import datetime as _dt
+    res = {"ok": False, "moved_files": 0, "moved_items": 0, "moves": [],
+           "updates": [], "skipped": [], "failed": [], "log": ""}
+    entries = plan.get("items") or []
+    ready = [e for e in entries if e.get("status") == "ready"]
+    for e in entries:
+        st = e.get("status")
+        if st == "ready":
+            continue
+        res["skipped"].append({"path": e.get("path") or "",
+                               "title": e.get("title") or "",
+                               "status": st or "skipped",
+                               "reason": e.get("reason") or st or "skipped"})
+    if not ready:
+        return res
+    lp = log_path or default_organize_log()
+
+    def _write_log(final):
+        tmp = lp + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("# game-library organize %s  mode=%s\n"
+                     % (_dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        plan.get("mode", "per_game")))
+            if plan.get("pattern"):
+                fh.write("# pattern: %s\n" % plan.get("pattern"))
+            fh.write("# base: %s\n" % plan.get("base_root", ""))
+            if not final:
+                fh.write("# STATUS running\n")
+                for e in ready:
+                    for o, n in e.get("moves") or []:
+                        fh.write(f"{o}\t{n}\n")
+            else:
+                fh.write("# STATUS finished  moved=%d files / %d titles  skipped=%d  failed=%d\n"
+                         % (res["moved_files"], res["moved_items"],
+                            len(res["skipped"]), len(res["failed"])))
+                for o, n in res["moves"]:
+                    fh.write(f"{o}\t{n}\n")
+                for s in res["skipped"]:
+                    fh.write("# SKIP %s\t%s\n" % (s.get("path") or "", s.get("reason") or ""))
+                for s in res["failed"]:
+                    fh.write("# FAILED %s\t%s\n" % (s.get("path") or "", s.get("reason") or ""))
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
             except Exception:
                 pass
+        os.replace(tmp, lp)
+
+    try:
+        _write_log(False)
+        res["log"] = lp
+    except Exception:
+        res["log"] = ""
+        lp = None
+    total = sum(len(e.get("moves") or []) for e in ready)
+    done_n = [0]
+    try:
+        for e in ready:
+            if progress:
+                try:
+                    progress(done_n[0], total, e.get("title") or os.path.basename(e.get("path") or ""))
+                except Exception:
+                    pass
+            tdir = e.get("target_dir") or ""
+            # a folder item must not move if something inside it failed earlier
+            ep = e.get("path") or ""
+            if ep and os.path.isdir(_long_path(ep)):
+                epn = os.path.normcase(os.path.abspath(ep)) + os.sep
+                child_fail = next((f for f in res["failed"]
+                                   if os.path.normcase(os.path.abspath(f.get("path") or "")).startswith(epn)), None)
+                if child_fail is not None:
+                    res["failed"].append({"path": ep, "title": e.get("title") or "",
+                                          "reason": "inside it, %s could not be moved" % os.path.basename(child_fail.get("path") or "")})
+                    continue
+            if os.path.lexists(_long_path(tdir)) and not os.path.isdir(_long_path(tdir)):
+                res["failed"].append({"path": e.get("path") or "", "title": e.get("title") or "",
+                                      "reason": "target folder path is a file"})
+                continue
+            try:
+                os.makedirs(_long_path(tdir), exist_ok=True)
+            except Exception as ex:
+                res["failed"].append({"path": e.get("path") or "", "title": e.get("title") or "",
+                                      "reason": "cannot create folder: %s" % ex})
+                continue
+            done, aborted = [], ""
+            for sp, np in e.get("moves") or []:
+                is_dir, want_size = False, None
+                try:
+                    if not os.path.lexists(_long_path(sp)):
+                        aborted = "source vanished: " + os.path.basename(sp)
+                        break
+                    if os.path.lexists(_long_path(np)):
+                        aborted = "target appeared: " + os.path.basename(np)
+                        break
+                    is_dir = os.path.isdir(_long_path(sp))
+                    if not is_dir:
+                        want_size = os.path.getsize(_long_path(sp))
+                    os.rename(_long_path(sp), _long_path(np))
+                except Exception as ex:
+                    aborted = "move failed: %s" % ex
+                    break
+                if not os.path.lexists(_long_path(np)):
+                    aborted = "verification failed: " + os.path.basename(np)
+                    done.append((sp, np))      # remember so rollback can try
+                    break
+                if not is_dir:
+                    try:
+                        if os.path.getsize(_long_path(np)) != want_size:
+                            aborted = "size mismatch after move: " + os.path.basename(np)
+                            done.append((sp, np))
+                            break
+                    except OSError as ex:
+                        aborted = "verification error: %s" % ex
+                        done.append((sp, np))
+                        break
+                done.append((sp, np))
+                done_n[0] += 1
+                if progress:
+                    try:
+                        progress(done_n[0], total, os.path.basename(np))
+                    except Exception:
+                        pass
+            if aborted:
+                rb_err = ""
+                for sp, np in reversed(done):
+                    try:
+                        if os.path.lexists(_long_path(np)) and not os.path.lexists(_long_path(sp)):
+                            os.rename(_long_path(np), _long_path(sp))
+                        if os.path.lexists(_long_path(np)):
+                            rb_err += " · rollback left: " + os.path.basename(np)
+                    except Exception as ex:
+                        rb_err += " · rollback failed: %s" % ex
+                res["failed"].append({"path": e.get("path") or "", "title": e.get("title") or "",
+                                      "reason": aborted + rb_err})
+                continue
+            for sp, np in done:
+                res["moves"].append([sp, np])
+            res["moved_files"] += len(done)
+            res["moved_items"] += 1
+            dmap = dict(done)
+            new_primary = dmap.get(e.get("path"))
+            if new_primary is None and done:
+                new_primary = done[0][1]
+            if new_primary:
+                res["updates"].append({"path": e.get("path") or "", "new_path": new_primary,
+                                       "moves": [[sp, np] for sp, np in done],
+                                       "sig": e.get("sig") or ""})
+    finally:
+        if lp:
+            try:
+                _write_log(True)
+            except Exception:
+                pass
+    res["ok"] = res["moved_items"] > 0
+    return res
+
+
+def _organize_apply_updates(items, res):
+    """Apply organize_execute() updates (new paths, parts, signature) to the
+    scanned item dicts in place."""
+    by_path = {}
+    for it in items or []:
+        if it.get("path"):
+            by_path[os.path.normcase(os.path.abspath(it["path"]))] = it
+    for up in res.get("updates") or []:
+        old = up.get("path") or ""
+        it = by_path.get(os.path.normcase(os.path.abspath(old)))
+        if it is None and old in [x.get("path") for x in items or []]:
+            it = next((x for x in items if x.get("path") == old), None)
+        if it is None:
+            continue
+        dmap = {os.path.normcase(os.path.abspath(o)): n for o, n in up.get("moves") or []}
+        it["path"] = up.get("new_path") or it.get("path")
+        if it.get("parts"):
+            it["parts"] = [dmap.get(os.path.normcase(os.path.abspath(pp)), pp)
+                           for pp in it["parts"]]
+        if up.get("sig"):
+            it["sig"] = up["sig"]
+        # keep the lookup map fresh for later updates in the same run
+        by_path[os.path.normcase(os.path.abspath(it["path"]))] = it
+
+
+def organize_by_game(items, dest_root, folder_name="Game Library",
+                     progress=None, mode="per_game", pattern=None):
+    """Plan + execute organizer (classic API used by the Tk window and CLI).
+
+    Same layout and same (moved, skipped) return value as before, but backed
+    by organize_plan()/organize_execute(): write-ahead log, verified moves,
+    per-item rollback and strict conflict handling. Writes a revert log in
+    %LOCALAPPDATA%\\Loopayeh\\GameLibrary\\logs. Updates item['path'],
+    item['parts'] and item['sig'] in place.
+    """
+    plan = organize_plan(items, dest_root, folder_name=folder_name, mode=mode,
+                         pattern=pattern)
+    res = organize_execute(plan, log_path=default_organize_log(), progress=progress)
+    _organize_apply_updates(items, res)
+    moved = [(m[0], m[1]) for m in res["moves"]]
+    skipped = [(s.get("path") or "", s.get("reason") or "") for s in res["skipped"]]
+    for f in res["failed"]:
+        skipped.append((f.get("path") or "", f.get("reason") or "failed"))
     return moved, skipped
+
+
+def revert_log_plan(log_path):
+    """Inspect a revert log without touching anything.
+
+    Returns {pairs, entries:[{current, restore, status, reason}], kind,
+             ready, skipped}. status is 'ready' or 'skip' (+ reason)."""
+    pairs = parse_revert_log(log_path)
+    entries = []
+    for cur, rst in pairs or []:
+        e = {"current": cur, "restore": rst, "status": "ready", "reason": ""}
+        if os.path.normcase(cur) == os.path.normcase(rst):
+            e["status"] = "skip"
+            e["reason"] = "same path"
+        elif not os.path.lexists(_long_path(cur)):
+            e["status"] = "skip"
+            e["reason"] = "current file not found"
+        elif os.path.lexists(_long_path(rst)):
+            e["status"] = "skip"
+            e["reason"] = "restore target exists: " + os.path.basename(rst)
+        entries.append(e)
+    base = os.path.basename(log_path or "").lower()
+    kind = "organize" if base.startswith("organize") else "rename"
+    return {"pairs": pairs, "entries": entries, "kind": kind,
+            "ready": sum(1 for e in entries if e["status"] == "ready"),
+            "skipped": sum(1 for e in entries if e["status"] == "skip")}
+
+
+def _prune_empty_organized_dirs(paths, base_root=None):
+    """Remove now-empty folders of the organized tree only.
+
+    * directories inside the log's recorded base folder (when it is not a
+      drive root) are removed when empty, including the base folder itself;
+    * legacy logs without a base still prune inside any 'Game Library' path.
+    Never touches a drive root or anything outside those trees.
+    """
+    allowed = ""
+    if base_root:
+        try:
+            ab = os.path.abspath(base_root).rstrip("\\/")
+            if ab and os.path.dirname(ab) != ab:   # never a drive root
+                allowed = os.path.normcase(ab)
+        except Exception:
+            allowed = ""
+    cand = {}
+    for p in paths or []:
+        d = os.path.dirname(p)
+        while d and os.path.dirname(d) != d:
+            try:
+                nd = os.path.normcase(os.path.abspath(d))
+                inside = bool(allowed) and (nd == allowed or nd.startswith(allowed + os.sep))
+                legacy = "game library" in [x.lower() for x in d.split(os.sep)]
+                if inside or legacy:
+                    cand[nd] = d
+                d = os.path.dirname(d)
+            except Exception:
+                break
+    for nd in sorted(cand, key=lambda x: (len(x), x.count(os.sep)), reverse=True):
+        d = cand[nd]
+        if allowed:
+            # allowed tree is authoritative; don't climb above it via legacy
+            if not (nd == allowed or nd.startswith(allowed + os.sep)):
+                if not ("game library" in [x.lower() for x in d.split(os.sep)]):
+                    continue
+        try:
+            if os.path.isdir(_long_path(d)) and not os.listdir(_long_path(d)):
+                os.rmdir(_long_path(d))
+        except Exception:
+            pass
+
+
+def _log_base_root(log_path):
+    """Read the '# base:' line from an organize log ('' if absent)."""
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as fh:
+            for _ in range(8):
+                line = fh.readline()
+                if not line:
+                    break
+                if line.startswith("# base:"):
+                    return line.split(":", 1)[1].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def revert_from_log(log_path, kind=None):
+    """Safely revert the moves recorded in *log_path*.
+
+    * never overwrites: restore targets that already exist are skipped
+    * organize logs are restored deepest-path-first
+    * only empty folders inside a 'Game Library' tree are pruned afterwards
+    Returns {ok, reverted, skipped, skip_samples, moves, msg, kind}.
+    """
+    vp = revert_log_plan(log_path)
+    kind = kind or vp.get("kind") or "rename"
+    ready = [(e["current"], e["restore"]) for e in vp["entries"] if e["status"] == "ready"]
+    skipped = [(e["current"], e["reason"]) for e in vp["entries"] if e["status"] == "skip"]
+    if kind == "organize":
+        ready = sorted(ready, key=lambda p: len(os.path.abspath(p[0]).split(os.sep)),
+                       reverse=True)
+    if not ready:
+        return {"ok": False, "reverted": 0, "skipped": len(skipped),
+                "skip_samples": [[os.path.basename(c), str(r)] for c, r in skipped[:8]],
+                "moves": [], "kind": kind,
+                "msg": "Nothing to revert — no recorded move can be restored"
+                       + (f" ({len(skipped)} skipped)" if skipped else "")}
+    rev, skip2 = apply_revert(ready)
+    skipped.extend(skip2)
+    if kind == "organize":
+        # prune the folders the files were moved OUT of (the organized tree)
+        _prune_empty_organized_dirs([cur for cur, _rst in rev],
+                                    base_root=_log_base_root(log_path))
+    msg = ("Un-organized" if kind == "organize" else "Reverted") + f" {len(rev)} item(s)"
+    if skipped:
+        msg += f", skipped {len(skipped)}"
+    if log_path:
+        msg += f" ({os.path.basename(log_path)})"
+    return {"ok": bool(rev), "reverted": len(rev), "skipped": len(skipped),
+            "skip_samples": [[os.path.basename(c), str(r)] for c, r in skipped[:8]],
+            "moves": [[cur, rst] for cur, rst in rev], "msg": msg, "kind": kind}
+
+
+def list_revert_logs(kind="organize"):
+    """List saved revert logs (organize_*.log / batch_rename_*.log), newest first."""
+    prefix = "organize_" if kind == "organize" else "batch_rename_"
+    dirs, seen = [], set()
+    for d in (os.path.join(_user_data_dir(), "logs"), _app_dir()):
+        try:
+            ad = os.path.abspath(d)
+        except Exception:
+            continue
+        if ad not in seen and os.path.isdir(ad):
+            seen.add(ad)
+            dirs.append(ad)
+    out = []
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for fn in names:
+            low = fn.lower()
+            if not low.endswith(".log") or not low.startswith(prefix):
+                continue
+            p = os.path.join(d, fn)
+            if not os.path.isfile(p):
+                continue
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            vp = revert_log_plan(p)
+            status, n_skip, n_fail = "unknown", 0, 0
+            try:
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    for i, line in enumerate(fh):
+                        if i > 60:
+                            break
+                        s = line.strip()
+                        su = s.upper()
+                        if su.startswith("# STATUS"):
+                            sl = s.lower()
+                            status = ("finished" if "finished" in sl
+                                      else "aborted" if "aborted" in sl
+                                      else "running" if "running" in sl else status)
+                        elif su.startswith("# SKIP"):
+                            n_skip += 1
+                        elif su.startswith("# FAILED"):
+                            n_fail += 1
+            except Exception:
+                pass
+            if status == "unknown":
+                status = "finished" if vp["pairs"] else "empty"
+            out.append({"name": fn, "path": p, "kind": kind, "dir": d,
+                        "mtime": st.st_mtime, "size": st.st_size,
+                        "entries": len(vp["pairs"]), "ready": vp["ready"],
+                        "will_skip": vp["skipped"], "status": status,
+                        "skipped_note": n_skip, "failed_note": n_fail})
+    out.sort(key=lambda r: r.get("mtime") or 0, reverse=True)
+    return out
 
 
 def default_organize_log():
@@ -1231,8 +2298,11 @@ def load_library(path):
     return items
 
 
-def export_pdf(items, dest, shop_name=None, theme="light"):
-    """Customer PDF (English): cover + title/ID/version/format/size."""
+def export_pdf(items, dest, shop_name=None, theme="light", layout="list"):
+    """Customer PDF (English): cover + title/ID/version/format/size.
+
+    layout: "list" (one row per game) or "grid" (cover cards, 3 per row).
+    """
     shop_name = SHOP_NAME  # fixed shop branding, not user-changeable
     from reportlab.lib.pagesizes import A4
     from reportlab.lib import colors
@@ -1242,9 +2312,12 @@ def export_pdf(items, dest, shop_name=None, theme="light"):
                                     Image as RLImage, Paragraph, Spacer)
     from reportlab.lib.utils import ImageReader  # noqa: F401 (validates PNGs)
     from datetime import date
-    from PIL import Image as PILImage
+    from PIL import Image as PILImage, ImageDraw as PILImageDraw
 
     dark = (theme or "light").lower() == "dark"
+    layout = (layout or "list").strip().lower()
+    if layout not in ("grid", "covers"):
+        layout = "list"
     page_bg = colors.HexColor("#171717") if dark else colors.white
     body_fg = colors.white if dark else colors.black
     title_fg = colors.white if dark else colors.black
@@ -1290,16 +2363,51 @@ def export_pdf(items, dest, shop_name=None, theme="light"):
         try:
             im = PILImage.open(io.BytesIO(png_bytes)).convert("RGB")
             im.thumbnail(box)
-            p = os.path.join(tmp, f"cv{len(tmp_files)}.png")
-            im.save(p, "PNG")
+            p = os.path.join(tmp, f"cv{len(tmp_files)}.jpg")
+            im.save(p, "JPEG", quality=88)
             tmp_files.append(p)
             return p
         except Exception:
             return None
 
+    _ph_rgb = (42, 42, 42) if dark else (233, 237, 242)
+    _bg_rgb = (23, 23, 23) if dark else (255, 255, 255)
+
+    def rounded_cover(cv, w_mm, h_mm, rad_mm):
+        """Cover cropped to fill w x h, corners rounded onto the page bg."""
+        W = 360
+        H = max(1, int(round(W * h_mm / w_mm)))
+        r = max(0, int(round(rad_mm * W / w_mm)))
+        im = None
+        if cv:
+            try:
+                im = PILImage.open(io.BytesIO(cv)).convert("RGB")
+            except Exception:
+                im = None
+        if im is None:
+            im = PILImage.new("RGB", (W, H), _ph_rgb)
+        else:
+            k = max(W / im.width, H / im.height)
+            im = im.resize((max(W, int(im.width * k + 0.5)),
+                            max(H, int(im.height * k + 0.5))),
+                           PILImage.LANCZOS)
+            left = (im.width - W) // 2
+            top = (im.height - H) // 2
+            im = im.crop((left, top, left + W, top + H))
+        mask = PILImage.new("L", (W, H), 0)
+        PILImageDraw.Draw(mask).rounded_rectangle(
+            [0, 0, W - 1, H - 1], radius=r, fill=255)
+        out = PILImage.new("RGB", (W, H), _bg_rgb)
+        out.paste(im, (0, 0), mask)
+        p = os.path.join(tmp, f"rc{len(tmp_files)}.jpg")
+        out.save(p, "JPEG", quality=88)
+        tmp_files.append(p)
+        return RLImage(p, width=w_mm, height=h_mm)
+
+    _edge = 8 * mm if layout == "covers" else 14 * mm
     doc = SimpleDocTemplate(dest, pagesize=A4,
-                            leftMargin=14 * mm, rightMargin=14 * mm,
-                            topMargin=14 * mm, bottomMargin=14 * mm,
+                            leftMargin=_edge, rightMargin=_edge,
+                            topMargin=_edge, bottomMargin=_edge,
                             title=shop_name)
     def _bg(canvas, _doc):
         canvas.saveState()
@@ -1319,10 +2427,13 @@ def export_pdf(items, dest, shop_name=None, theme="light"):
                                           "logo.png"))
         for _lp in _cands:
             if os.path.isfile(_lp):
-                _lim = PILImage.open(_lp).convert("RGB")
+                _lim = PILImage.open(_lp).convert("RGBA")
                 _lim.thumbnail((140, 140))
+                _bgc = (23, 23, 23, 255) if dark else (255, 255, 255, 255)
+                _flat = PILImage.new("RGBA", _lim.size, _bgc)
+                _flat.alpha_composite(_lim)
                 _logo_file = os.path.join(tmp, "shoplogo.png")
-                _lim.save(_logo_file, "PNG")
+                _flat.convert("RGB").save(_logo_file, "PNG")
                 tmp_files.append(_logo_file)
                 break
     except Exception:
@@ -1342,59 +2453,157 @@ def export_pdf(items, dest, shop_name=None, theme="light"):
         ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
         ("BACKGROUND", (0, 0), (-1, -1), page_bg),
     ]))
-    story = [_head, Spacer(1, 8)]
+    story = []
+    if layout == "covers":
+        # Promo wall: covers only, no text at all (poster / advertising).
+        per_row = 4
+        gap = 3 * mm
+        cell_w = (A4[0] - 16 * mm) / per_row
+        card_w = cell_w - gap
+        rows = []
+        for i in range(0, len(items), per_row):
+            chunk = items[i:i + per_row]
+            cells = [rounded_cover(it.get("cover") or b"", card_w,
+                                   card_w, 3 * mm) for it in chunk]
+            cells += [""] * (per_row - len(cells))
+            rows.append(cells)
+        wall = Table(rows, colWidths=[cell_w] * per_row, hAlign="CENTER")
+        wall.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), gap / 2),
+            ("RIGHTPADDING", (0, 0), (-1, -1), gap / 2),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), gap),
+        ]))
+        story.append(wall)
+    elif layout == "grid":
+        story += [_head, Spacer(1, 8)]
+        # Cover cards: 3 per row, same header/total as the list layout.
+        per_row = 3
+        gap = 4 * mm
+        pad = 3 * mm
+        cell_w = (182 * mm) / per_row
+        card_w = cell_w - gap
+        inner_w = card_w - 2 * pad
+        card_bg = colors.HexColor("#202020") if dark else colors.HexColor("#f7f8fa")
+        ph_bg = colors.HexColor("#2a2a2a") if dark else colors.HexColor("#e9edf2")
+        gtitle = styles["Normal"]
+        gtitle.fontSize = 9.5
+        gtitle.leading = 11.5
+        gtitle.fontName = "Helvetica-Bold"
+        gtitle.textColor = title_fg
 
-    header = ["Cover", "Game", "Format", "Size"]
-    data = [header]
-    for it in items:
-        cv = it.get("cover") or b""
-        tp = thumb_png(cv, box=(128, 128)) if cv else None
-        cell_img = RLImage(tp, width=17 * mm, height=17 * mm) if tp else ""
-        game = [Paragraph(it.get("title", "-"), title_cell),
-                Paragraph(f"{it.get('title_id', '-')} · v{it.get('version', '-')}",
-                          mono)]
-        if it.get("fa"):
-            game.append(Paragraph('<font color="#9efd88"><b>FA subtitle</b></font>',
-                                  mono))
-        _fc = fmt_color(it)
-        data.append([cell_img, game,
-                     Paragraph(f'<font color="{_fc}"><b>{it.get("fmt", "?")}</b></font>',
-                               cell),
-                     Paragraph(f"<b>{it.get('size_str', '-')}</b>", cell)])
-    widths = [24 * mm, 100 * mm, 24 * mm, 28 * mm]
-    t = Table(data, colWidths=widths, repeatRows=1)
-    t.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), head_bg),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTSIZE", (0, 0), (-1, 0), 10),
-        ("ALIGN", (0, 0), (0, -1), "CENTER"),
-        ("ALIGN", (2, 0), (3, -1), "CENTER"),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("LINEBELOW", (0, 0), (-1, 0), 1, head_bg),
-        ("LINEBELOW", (0, 1), (-1, -2), 0.5, line_col),
-        ("TOPPADDING", (0, 0), (-1, -1), 5),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-        ("LEFTPADDING", (1, 1), (1, -1), 8),
-        ("BACKGROUND", (0, 1), (-1, -1), page_bg),
-        ("TEXTCOLOR", (0, 1), (-1, -1), body_fg),
-    ]))
-    story.append(t)
-    _n = len(items)
-    _tot = sum((it.get("size", 0) or 0) for it in items)
-    story.append(Spacer(1, 10))
-    story.append(Paragraph(
-        "Total: %d game%s · %s" % (_n, "" if _n == 1 else "s", fmt_size(_tot)),
-        total_style))
-    foot = styles["Normal"]
-    foot.fontSize = 8
-    foot.leading = 10
-    foot.textColor = sub_fg
-    foot.alignment = 1
-    story.append(Spacer(1, 6))
-    story.append(Paragraph(
-        'Made with Game Library · <a '
-        'href="https://github.com/Loopayeh/game-library" color="#91c8f6">'
-        'github.com/Loopayeh/game-library</a>', foot))
+        def _cover(cv):
+            p = thumb_png(cv, box=(360, 480)) if cv else None
+            if not p:
+                return Table([[""]], colWidths=[inner_w],
+                             rowHeights=[54 * mm],
+                             style=[("BACKGROUND", (0, 0), (-1, -1), ph_bg),
+                                    ("BOX", (0, 0), (-1, -1), 0.5, line_col)])
+            try:
+                iw, ih = PILImage.open(p).size
+                k = min(inner_w / iw, (54 * mm) / ih)
+                return RLImage(p, width=iw * k, height=ih * k)
+            except Exception:
+                return ""
+
+        def _card(it):
+            meta = "%s · v%s" % (it.get("title_id", "-"),
+                                 it.get("version", "-"))
+            if it.get("fa"):
+                meta += ' · <font color="#9efd88"><b>FA</b></font>'
+            badge = ('<font color="%s"><b>%s</b></font> · %s'
+                     % (fmt_color(it), it.get("fmt", "?"),
+                        it.get("size_str", "-")))
+            body = Table([[_cover(it.get("cover") or b"")],
+                          [Paragraph(it.get("title", "-"), gtitle)],
+                          [Paragraph(meta, mono)],
+                          [Paragraph(badge, cell)]],
+                         colWidths=[inner_w])
+            body.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), card_bg),
+                ("BOX", (0, 0), (-1, -1), 0.6, line_col),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("ALIGN", (0, 0), (0, 0), "CENTER"),
+                ("LEFTPADDING", (0, 0), (-1, -1), pad),
+                ("RIGHTPADDING", (0, 0), (-1, -1), pad),
+                ("TOPPADDING", (0, 0), (0, 0), pad),
+                ("BOTTOMPADDING", (0, 0), (0, 0), 2 * mm),
+                ("TOPPADDING", (0, 1), (-1, -1), 1.2 * mm),
+                ("BOTTOMPADDING", (0, 1), (-1, -1), 0.8 * mm),
+            ]))
+            return body
+
+        rows = []
+        for i in range(0, len(items), per_row):
+            chunk = items[i:i + per_row]
+            cells = [_card(it) for it in chunk]
+            cells += [""] * (per_row - len(cells))
+            rows.append(cells)
+        grid = Table(rows, colWidths=[cell_w] * per_row, hAlign="CENTER")
+        grid.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), gap / 2),
+            ("RIGHTPADDING", (0, 0), (-1, -1), gap / 2),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3 * mm),
+        ]))
+        story.append(grid)
+    else:
+        story += [_head, Spacer(1, 8)]
+        header = ["Cover", "Game", "Format", "Size"]
+        data = [header]
+        for it in items:
+            cv = it.get("cover") or b""
+            tp = thumb_png(cv, box=(128, 128)) if cv else None
+            cell_img = RLImage(tp, width=17 * mm, height=17 * mm) if tp else ""
+            game = [Paragraph(it.get("title", "-"), title_cell),
+                    Paragraph(f"{it.get('title_id', '-')} · v{it.get('version', '-')}",
+                              mono)]
+            if it.get("fa"):
+                game.append(Paragraph('<font color="#9efd88"><b>FA subtitle</b></font>',
+                                      mono))
+            _fc = fmt_color(it)
+            data.append([cell_img, game,
+                         Paragraph(f'<font color="{_fc}"><b>{it.get("fmt", "?")}</b></font>',
+                                   cell),
+                         Paragraph(f"<b>{it.get('size_str', '-')}</b>", cell)])
+        widths = [24 * mm, 100 * mm, 24 * mm, 28 * mm]
+        t = Table(data, colWidths=widths, repeatRows=1)
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), head_bg),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTSIZE", (0, 0), (-1, 0), 10),
+            ("ALIGN", (0, 0), (0, -1), "CENTER"),
+            ("ALIGN", (2, 0), (3, -1), "CENTER"),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("LINEBELOW", (0, 0), (-1, 0), 1, head_bg),
+            ("LINEBELOW", (0, 1), (-1, -2), 0.5, line_col),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LEFTPADDING", (1, 1), (1, -1), 8),
+            ("BACKGROUND", (0, 1), (-1, -1), page_bg),
+            ("TEXTCOLOR", (0, 1), (-1, -1), body_fg),
+        ]))
+        story.append(t)
+    if layout != "covers":
+        _n = len(items)
+        _tot = sum((it.get("size", 0) or 0) for it in items)
+        story.append(Spacer(1, 10))
+        story.append(Paragraph(
+            "Total: %d game%s · %s" % (_n, "" if _n == 1 else "s",
+                                       fmt_size(_tot)),
+            total_style))
+        foot = styles["Normal"]
+        foot.fontSize = 8
+        foot.leading = 10
+        foot.textColor = sub_fg
+        foot.alignment = 1
+        story.append(Spacer(1, 6))
+        story.append(Paragraph(
+            'Made with Game Library · <a '
+            'href="https://github.com/Loopayeh/game-library" color="#4f8ef7">'
+            'github.com/Loopayeh/game-library</a>', foot))
     doc.build(story, onFirstPage=_bg, onLaterPages=_bg)
     for p in tmp_files:
         try:
@@ -1595,7 +2804,8 @@ def run_gui():
         has_pil = False
 
     state = {"items": [], "all_items": [], "photos": [], "folder": "",
-             "sort": "size", "fmts": list(FMTS), "pdf_theme": "dark"}
+             "sort": "size", "fmts": list(FMTS), "pdf_theme": "dark",
+             "pdf_layout": "list", "name_pattern": DEFAULT_NAME_TEMPLATE}
 
     root = tk.Tk()
     try:
@@ -1740,6 +2950,16 @@ def run_gui():
     def _on_theme(_e):
         state["pdf_theme"] = themevar.get()
     themebox.bind("<<ComboboxSelected>>", _on_theme)
+    ttk.Label(header, text="Layout:", style="Muted.TLabel").pack(
+        side="left", padx=(10, 0))
+    layoutvar = tk.StringVar(value="list")
+    layoutbox = ttk.Combobox(header, textvariable=layoutvar, state="readonly",
+                             width=7, values=["list", "grid", "covers"])
+    layoutbox.pack(side="left", padx=(6, 0))
+    layoutbox.set("list")
+    def _on_layout(_e):
+        state["pdf_layout"] = layoutvar.get()
+    layoutbox.bind("<<ComboboxSelected>>", _on_layout)
     ttk.Separator(header, orient="vertical").pack(side="left", fill="y",
                                                   padx=(12, 6), pady=2)
     ttk.Label(header, text="Library:", style="Muted.TLabel").pack(
@@ -2986,7 +4206,7 @@ def run_gui():
         except Exception:
             pass
         return None
-    for _w in (searchbox, themebox, sortbox, tree):
+    for _w in (searchbox, themebox, layoutbox, sortbox, tree):
         try:
             _w.bind("<KeyPress>", _undo_press, add="+")
         except Exception:
@@ -3097,7 +4317,8 @@ def run_gui():
         root.update_idletasks()
         try:
             theme = state.get("pdf_theme", "dark")
-            export_pdf(items, dest, theme=theme)
+            layout = state.get("pdf_layout", "list")
+            export_pdf(items, dest, theme=theme, layout=layout)
             _st = sum((it.get("size", 0) or 0) for it in items)
             extra = " (%s)" % tag if tag else ""
             statusvar.set("Saved %s - %d games · %s%s"
@@ -3348,38 +4569,55 @@ def run_gui():
             statusvar.set("Nothing to rename")
             return
         plan = []
-        offskip = [0]
+        stat = {}
 
-        def _build_plan(inc):
+        def _build_plan(pattern, parts):
             del plan[:]
-            offskip[0] = 0
+            for _k in ("official", "missing", "empty", "same", "exists"):
+                stat[_k] = 0
             for _it in cands:
                 _old = _it.get("path") or ""
                 if is_official_pkg(_it):
-                    offskip[0] += 1
+                    stat["official"] += 1
                     continue
-                _base = build_clean_name_from_item(_it, parts=inc)
-                if not _old or not _base or not os.path.exists(_old):
+                _base = build_name_from_template(_it, pattern, parts)
+                if not _old or not os.path.exists(_old):
+                    stat["missing"] += 1
+                    continue
+                if not _base:
+                    stat["empty"] += 1
                     continue
                 _isd = os.path.isdir(_old)
                 _ext = "" if _isd else os.path.splitext(
                     os.path.basename(_old))[1]
                 _new = os.path.join(os.path.dirname(_old), _base + _ext)
                 if os.path.normcase(_old) == os.path.normcase(_new):
+                    stat["same"] += 1
                     continue
                 if os.path.exists(_new):
+                    stat["exists"] += 1
                     continue
                 plan.append((_it, _old, _new))
 
-        _build_plan({k: True for k, _ in NAME_PARTS})
-        if not plan:
-            if offskip[0]:
-                statusvar.set(
-                    "Nothing to rename (%d official skipped - "
-                    "never renamed)" % offskip[0])
-            else:
-                statusvar.set("Nothing to rename (names already clean)")
-            return
+        def _stat_note():
+            bits = []
+            if stat.get("same"):
+                bits.append("%d already match this pattern" % stat["same"])
+            if stat.get("exists"):
+                bits.append("%d target names already exist"
+                            % stat["exists"])
+            if stat.get("empty"):
+                bits.append("%d would get an empty name" % stat["empty"])
+            if stat.get("official"):
+                bits.append("%d official package%s skipped (never renamed)"
+                            % (stat["official"],
+                               "" if stat["official"] == 1 else "s"))
+            if stat.get("missing"):
+                bits.append("%d not found on disk" % stat["missing"])
+            return " · ".join(bits)
+
+        _build_plan(state.get("name_pattern") or DEFAULT_NAME_TEMPLATE,
+                    {k: True for k, _ in NAME_PARTS})
         dlg = tk.Toplevel(root)
         dlg.title(f"Batch rename ({len(plan)} items)")
         dlg.configure(bg=BG)
@@ -3390,25 +4628,35 @@ def run_gui():
         dlg.minsize(620, 380)
         btns = tk.Frame(dlg, bg=BG)
         btns.pack(side="bottom", fill="x", padx=14, pady=(6, 14))
-        msgvar = tk.StringVar(value="Double-click a row to exclude it."
-                              + (" %d official skipped (never renamed)."
-                                 % offskip[0] if offskip[0] else ""))
+        msgvar = tk.StringVar(value="Double-click a row to exclude it.")
         tk.Label(dlg, textvariable=msgvar, bg=BG, fg=MUTED,
                  font=FONT_SMALL, anchor="w").pack(side="bottom", fill="x",
                                                    padx=14)
-        partframe = tk.Frame(dlg, bg=BG)
-        partframe.pack(side="top", fill="x", padx=12, pady=(12, 0))
-        tk.Label(partframe, text="Include:", bg=BG, fg=MUTED,
+        incframe = tk.Frame(dlg, bg=BG)
+        incframe.pack(side="top", fill="x", padx=12, pady=(12, 0))
+        tk.Label(incframe, text="Include:", bg=BG, fg=MUTED,
                  font=FONT_SMALL).pack(side="left")
         _pvars = {}
         for _k, _lbl in NAME_PARTS:
             _v = tk.BooleanVar(value=True)
             _pvars[_k] = _v
-            tk.Checkbutton(partframe, text=_lbl, variable=_v, bg=BG,
+            tk.Checkbutton(incframe, text=_lbl, variable=_v, bg=BG,
                            fg=TEXT, selectcolor=CARD2, activebackground=BG,
                            activeforeground=TEXT, font=FONT_SMALL,
-                           command=lambda: _on_parts()).pack(side="left",
-                                                             padx=(8, 0))
+                           command=lambda: _apply_pattern()).pack(
+                               side="left", padx=(8, 0))
+        partframe = tk.Frame(dlg, bg=BG)
+        partframe.pack(side="top", fill="x", padx=12, pady=(8, 0))
+        tk.Label(partframe, text="Pattern:", bg=BG, fg=MUTED,
+                 font=FONT_SMALL).pack(side="left")
+        patvar = tk.StringVar(value=state.get("name_pattern")
+                              or DEFAULT_NAME_TEMPLATE)
+        patentry = ttk.Entry(partframe, textvariable=patvar)
+        patentry.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        tk.Label(dlg, text="tokens: " + NAME_TOKENS_HINT
+                 + "   (unticked parts are dropped)", bg=BG, fg=MUTED,
+                 font=FONT_SMALL, anchor="w").pack(side="top", fill="x",
+                                                   padx=14, pady=(2, 0))
         tv = ttk.Treeview(dlg, columns=("use", "old", "new"),
                           show="headings", height=14)
         tv.heading("use", text="\u2713")
@@ -3423,17 +4671,14 @@ def run_gui():
         tv.pack(side="top", fill="both", expand=True, padx=12, pady=(12, 6))
         on = set(range(len(plan)))
 
-        def _on_parts():
-            _build_plan({k: _pvars[k].get() for k, _ in NAME_PARTS})
-            on.clear()
-            on.update(range(len(plan)))
-            try:
-                dlg.title(f"Batch rename ({len(plan)} items)")
-            except Exception:
-                pass
+        def _msg():
+            note = _stat_note()
             if not plan:
-                msgvar.set("Nothing to rename with these parts")
-            _fill()
+                return ("Nothing to rename with this pattern"
+                        + (" — " + note if note else "")
+                        + ". Edit the pattern above.")
+            return ("Double-click a row to exclude it."
+                    + (" — " + note if note else ""))
 
         def _fill():
             for _iid in list(tv.get_children()):
@@ -3443,6 +4688,33 @@ def run_gui():
                           values=("\u2713" if _i in on else "",
                                   os.path.basename(_o),
                                   os.path.basename(_n)))
+            msgvar.set(_msg())
+
+        _pat_job = [None]
+
+        def _apply_pattern():
+            _pat_job[0] = None
+            state["name_pattern"] = patvar.get()
+            _parts = {k: _pvars[k].get() for k, _ in NAME_PARTS}
+            _build_plan(patvar.get(), _parts)
+            on.clear()
+            on.update(range(len(plan)))
+            try:
+                dlg.title(f"Batch rename ({len(plan)} items)")
+            except Exception:
+                pass
+            _fill()
+
+        def _on_pattern(_e=None):
+            if _pat_job[0] is not None:
+                try:
+                    dlg.after_cancel(_pat_job[0])
+                except Exception:
+                    pass
+            _pat_job[0] = dlg.after(250, _apply_pattern)
+
+        patentry.bind("<KeyRelease>", _on_pattern)
+        patentry.bind("<FocusOut>", lambda _e: _apply_pattern())
 
         _fill()
 
@@ -3627,7 +4899,6 @@ def run_gui():
             drv, _ = os.path.splitdrive(os.path.abspath(p))
             _dest = (drv + os.sep) if drv else os.path.dirname(p)
             by_root.setdefault(_dest, []).append(it)
-        from tkinter import messagebox as _mb
         _preview = []
         for _rt, _its in by_root.items():
             _groups = {}
@@ -3635,17 +4906,61 @@ def run_gui():
                 _groups.setdefault(_organize_group_key(_it), []).append(_it)
             _preview.append("%s -> Game Library/ (%d games, %d folders)"
                             % (_rt, len(_its), len(_groups)))
-        if not _mb.askyesno(
-                "Organize to folders",
-                "Move these into 'Game Library/<Game>/' subfolders?\n\n"
-                + "\n".join(_preview[:10])
-                + ("\n..." if len(_preview) > 10 else "")
-                + "\n\nOnly the %d selected item(s) will be moved. "
-                  "Layout per console: PS4|PS5/FPKG/ flat "
-                  "(DLC in FPKG/DLC/<Game>/), PS4|PS5/Images/ flat "
-                  "(DLC in Images/DLC/<Game>/), PS4|PS5/Official PKG/<Game>/ "
-                  "(base+update together, DLC inside)." % len(cands)):
+        # confirm + pick the layout in one dialog
+        _odlg = tk.Toplevel(root)
+        _odlg.title("Organize to folders")
+        _odlg.configure(bg=BG)
+        _odlg.transient(root)
+        _odlg.grab_set()
+        _odlg.resizable(False, False)
+        tk.Label(_odlg,
+                 text="Move these into 'Game Library/<Game>/' folders?",
+                 bg=BG, fg=TEXT, font=FONT_MID, anchor="w").pack(
+                     fill="x", padx=16, pady=(14, 6))
+        tk.Label(_odlg, text="\n".join(_preview[:10])
+                 + ("\n..." if len(_preview) > 10 else ""),
+                 bg=BG, fg=MUTED, font=FONT_SMALL, justify="left",
+                 anchor="w").pack(fill="x", padx=16)
+        tk.Label(_odlg,
+                 text="Only the %d selected item(s) will be moved."
+                 % len(cands), bg=BG, fg=MUTED, font=FONT_SMALL,
+                 anchor="w").pack(fill="x", padx=16, pady=(6, 10))
+        tk.Label(_odlg, text="Layout:", bg=BG, fg=MUTED,
+                 font=FONT_SMALL, anchor="w").pack(fill="x", padx=16)
+        _modevar = tk.StringVar(value=normalize_organize_preset(
+            state.get("organize_mode", DEFAULT_ORGANIZE_PRESET)))
+        for _val, _txt in (
+                ("per_game", "Per Game (default): <Console>/<Game>/<Kind>/ "
+                             "(Updates and DLC inside; Official != FPKG)"),
+                ("by_kind", "By Kind: <Console>/<Kind>/<Game>/"),
+                ("by_type", "By Type: Games / Updates / DLC, DLC under <Game>"),
+                ("shelf", "A-Z Shelf: <Console>/<Letter>/<Game>/<Kind>/"),
+                ("flat", "Flat by Console: <Console>/<Kind>/ (flat files)")):
+            tk.Radiobutton(_odlg, text=_txt, variable=_modevar, value=_val,
+                           bg=BG, fg=TEXT, selectcolor=CARD2,
+                           activebackground=BG, activeforeground=TEXT,
+                           font=FONT_SMALL, anchor="w").pack(
+                               fill="x", padx=28)
+        _res = {"mode": None}
+        _obtns = tk.Frame(_odlg, bg=BG)
+        _obtns.pack(fill="x", padx=16, pady=14)
+
+        def _org_ok():
+            _res["mode"] = _modevar.get()
+            _odlg.destroy()
+        mkbtn(_obtns, text="Organize", style="Accent.TButton",
+              command=_org_ok).pack(side="left")
+        mkbtn(_obtns, text="Cancel", style="Ghost.TButton",
+              command=_odlg.destroy).pack(side="left", padx=(8, 0))
+        try:
+            _center_on_root(_odlg)
+        except Exception:
+            pass
+        _odlg.wait_window()
+        if not _res["mode"]:
             return
+        _mode = _res["mode"]
+        state["organize_mode"] = _mode
         statusvar.set("Organizing...")
         root.update_idletasks()
         # progress popup: always-on-top so minimizing the main window
@@ -3693,7 +5008,8 @@ def run_gui():
                     except Exception:
                         pass
                 for _rt, _its in by_root.items():
-                    _m, _s = organize_by_game(_its, _rt, progress=_prog)
+                    _m, _s = organize_by_game(_its, _rt, progress=_prog,
+                                              mode=_mode)
                     _moved_all.extend(_m)
                     _skip_all.extend(_s)
                     for _o, _n in _m:
@@ -3886,7 +5202,33 @@ def run_gui():
     root.mainloop()
 
 
-if __name__ == "__main__":
+def cli_main(argv=None):
+    """Command-line mode (--scan ...). Returns an exit code, or None when
+    there is no CLI request (the caller then opens the GUI)."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in ("--help", "-h"):
+        print("Game Library — CLI\n"
+              "  GameLibrary.exe --scan <folder|ALL> [options] [out.pdf|out.txt]\n"
+              "    --sort=size|title|added   --fmt=pkg,folder   --depth=1..8\n"
+              "    --console=ps5,ps4,ps3     --search=text       --farsi\n"
+              "    --hide-dlc --hide-updates --fresh            --theme=light|dark\n"
+              "    --layout=list|grid|covers                    --lib=<snapshot>\n"
+              "    --save-lib=<snapshot>     --organize [--organize-mode=per_game|by_kind|by_type|shelf|flat|custom]\n"
+              "                              [--organize-pattern='{console}/{game}/{kind}']")
+        return 0
+    # A windowed exe has no attached stdout: borrow the caller's console for CLI output.
+    if getattr(sys, "frozen", False):
+        try:
+            import ctypes
+            if ctypes.windll.kernel32.AttachConsole(-1):
+                for _nm in ("stdout", "stderr"):
+                    try:
+                        setattr(sys, _nm, open("CONOUT$", "w", encoding="utf-8",
+                                               errors="replace"))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
@@ -3895,8 +5237,8 @@ if __name__ == "__main__":
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    if len(sys.argv) >= 3 and sys.argv[1] == "--scan":
-        folder = sys.argv[2]
+    if len(argv) >= 2 and argv[0] == "--scan":
+        folder = argv[1]
         sort = "size"
         fmts = None
         depth = 6
@@ -3906,18 +5248,23 @@ if __name__ == "__main__":
         hide_dlc = False
         hide_updates = False
         theme = "light"
+        layout = "list"
         farsi_only = False
         lib = None
         save_lib_path = None
         out = None
         organize = False
-        for a in sys.argv[3:]:
+        organize_mode = "per_game"
+        organize_pattern = ""
+        for a in argv[2:]:
             if a.startswith("--sort="):
                 sort = a.split("=", 1)[1]
             elif a.startswith("--fmt="):
                 fmts = [f.strip() for f in a.split("=", 1)[1].split(",") if f.strip()]
             elif a.startswith("--theme="):
                 theme = a.split("=", 1)[1]
+            elif a.startswith("--layout="):
+                layout = a.split("=", 1)[1]
             elif a.startswith("--lib="):
                 lib = a.split("=", 1)[1]
             elif a.startswith("--save-lib="):
@@ -3932,6 +5279,11 @@ if __name__ == "__main__":
                 fresh = True
             elif a == "--organize":
                 organize = True
+            elif a.startswith("--organize-mode="):
+                organize_mode = (a.split("=", 1)[1].strip().lower()
+                                 .replace("-", "_"))
+            elif a.startswith("--organize-pattern="):
+                organize_pattern = a.split("=", 1)[1].strip()
             elif a.startswith("--console="):
                 consoles = set(
                     c.strip() for c in a.split("=", 1)[1].split(",")
@@ -3997,7 +5349,8 @@ if __name__ == "__main__":
                         (drv + os.sep) if drv else os.path.dirname(p),
                         []).append(it)
             for _rt, _its in by_root.items():
-                _m, _s = organize_by_game(_its, _rt)
+                _m, _s = organize_by_game(_its, _rt, mode=organize_mode,
+                                          pattern=organize_pattern or None)
                 print("ORGANIZED in %s: moved %d, skipped %d"
                       % (_rt, len(_m), len(_s)))
                 for _o, _n in _m[:20]:
@@ -4015,7 +5368,14 @@ if __name__ == "__main__":
                 export_txt(items, out)
                 print("TXT:", out, os.path.getsize(out), "bytes")
             else:
-                export_pdf(items, out, theme=theme)
-                print("PDF:", out, os.path.getsize(out), "bytes", f"[{theme}]")
-    else:
+                export_pdf(items, out, theme=theme, layout=layout)
+                print("PDF:", out, os.path.getsize(out), "bytes",
+                      f"[{theme}/{layout}]")
+        return 0
+    return None
+
+
+if __name__ == "__main__":
+    _rc = cli_main()
+    if _rc is None:
         run_gui()

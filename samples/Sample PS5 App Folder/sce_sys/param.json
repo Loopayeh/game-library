@@ -1,0 +1,17 @@
+{
+  "applicationCategoryType": 0,
+  "applicationDrmType": "free",
+  "contentId": "UP9000-PPSA99999_00-SAMPLEAPPFOLDER1",
+  "contentVersion": "01.000.000",
+  "masterVersion": "01.00",
+  "titleId": "PPSA99999",
+  "conceptId": "1000000",
+  "requiredSystemSoftwareVersion": "0x09000000",
+  "sdkVersion": "0x09000000",
+  "localizedParameters": {
+    "defaultLanguage": "en-US",
+    "en-US": {
+      "titleName": "Sample App Folder"
+    }
+  }
+}

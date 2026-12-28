@@ -5,3 +5,8 @@ build/
 installer/*.exe
 installer/innosetup/
 __pycache__/
+
+# legacy in-repo cache folders (current builds store cache/settings/logs in
+# %LOCALAPPDATA%\Loopayeh\GameLibrary)
+.gamelibrary_cache/
+.gamelist_cache/
