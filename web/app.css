@@ -549,9 +549,9 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; line-height
 .lr-fmt { display: inline-flex; align-items: center; gap: 5px; font-weight: 800; font-size: 10px; letter-spacing: .03em; }
 .card-meta .fmt { font-weight: 800; letter-spacing: .02em; }
 .srow .sico { width: 16px; height: 16px; border-radius: 4px; flex: none; box-shadow: 0 1px 4px rgba(0, 0, 0, .35); object-fit: contain; }
-.srow .sname.fmt-pkg, .srow .sname.fmt-iso, .srow .sname.fmt-exfat, .srow .sname.fmt-ffpfsc, .srow .sname.fmt-ffpkg, .srow .sname.fmt-folder { font-weight: 650; }
-.srow .sname.fmt-pkg { color: #E4E4E7; } .srow .sname.fmt-iso { color: #F0A56B; } .srow .sname.fmt-exfat { color: #6FE0C8; } .srow .sname.fmt-ffpfsc { color: #F6CB7E; }
-.srow .sname.fmt-ffpkg { color: #D4D4D8; } .srow .sname.fmt-folder { color: #C4C4CC; }
+/* Sidebar format labels stay neutral white like every other sidebar row; the
+   format colours live in the icons (same pattern as the TYPE section dots). */
+.srow .sname.fmt-pkg, .srow .sname.fmt-iso, .srow .sname.fmt-exfat, .srow .sname.fmt-ffpfsc, .srow .sname.fmt-ffpkg, .srow .sname.fmt-folder { color: #E4E4E7; font-weight: 650; }
 .srow.active .sname { color: #F4F4F5 !important; }
 .srow .sstar { color: var(--fav); font-size: 11px; flex: none; }
 
