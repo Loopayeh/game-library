@@ -16,10 +16,9 @@ Works with `.pkg` packages (official, FPKG and split sets), `.iso` disc images, 
 
 Grab the latest release from [Releases](../../releases/latest). Windows 10/11 x64, no Python needed.
 
-- **`GameLibrary-Setup-v1.3.1.exe`** — recommended. Per-user Setup (no admin), installs the fast folder build to `%LOCALAPPDATA%\Programs\Loopayeh\Game Library`, adds Start Menu and optional desktop shortcuts, and includes an uninstaller.
-- **`GameLibrary-1.3.1-Folder.zip`** — portable folder build: unzip anywhere and run `GameLibrary.exe` (fastest startup, no installation).
+- **`GameLibrary-Setup-v1.0.0.exe`** — recommended. Per-user Setup (no admin), installs the fast folder build to `%LOCALAPPDATA%\Programs\Loopayeh\Game Library`, adds Start Menu and optional desktop shortcuts, and includes an uninstaller.
 - **`GameLibrary.exe`** — portable single-file build (slower first launch, also used by in-app self-update).
-- `SHA256SUMS-v1.3.1.txt` — SHA-256 checksums for all assets.
+- `SHA256SUMS-v1.0.0.txt` — SHA-256 checksums for all assets.
 
 The UI is rendered in a native Edge WebView2 window (Runtime is preinstalled on Windows 11 and up-to-date Windows 10; install it from Microsoft if missing). The classic Tk window stays available with `--classic`.
 
@@ -30,15 +29,13 @@ The builds are unsigned, so Windows may warn before running them:
 - **Windows protected your PC** (SmartScreen, "Unknown publisher") — click **More info → Run anyway**.
 - **Smart App Control blocked an app** (Windows 11 with Smart App Control on) — there is no "Run anyway" button; run [from source](#build-from-source) or turn Smart App Control off.
 
-## What's new in v1.3.1
+## Highlights
 
-- **Graphite UI** — the shared theme used across PKG Sender and PKG Viewer: neutral matte charcoal surfaces (`#18181b` / `#1e1e21` / `#27272a`), soft silver chrome (`#ececef` primary buttons with dark ink), hairline white borders and no blue/purple gradients. Semantic colours are restrained and format badges keep their muted PKG Viewer hues.
-- **Archive health & repair** — health checks split-set part indices and catches numbering gaps: if a part of a split PKG was renamed or lost (e.g. `…_4.pkg` → `…-A022526300_4.pkg`), the remaining parts (`_0.._3`, `_5.._N`) no longer masquerade as complete. The dialog reports the missing expected part (`N of M parts present · numbering gap`) and offers **Fix name(s)** / **Fix all names (N)** when a renamed stray part can be matched to the official set.
-- **Folder build + per-user Setup** — Setup installs the fast onedir folder build (`GameLibrary.exe` + `_internal`) under `%LOCALAPPDATA%\Programs\Loopayeh\Game Library`, no admin required. Portable folder zip and single-file builds are attached too.
-- **Refreshed format icons** — new crisp **APP** icon matching the PKG / ISO / EXF / PFS / FPK icon set, and sidebar FORMAT labels are consistently white with the colours carried by the icons.
-- **Update check on startup** — the app checks GitHub Releases shortly after launch and shows the update dialog when a newer release exists; toggle **Check for updates on startup** in **About**.
-
-Full history: [CHANGELOG.md](CHANGELOG.md).
+- Browse PS3 / PS4 / PS5 collections with cover art, list view and a full details panel.
+- Archive health checks that find missing files, duplicates and broken split PKGs — with one-click repair for renamed parts.
+- Safe organize, rename and revert tools with live previews and full undo logs.
+- Export picked titles as PDF (dark or light, list / grid / covers wall), TXT, or copy to the clipboard.
+- Install with the per-user Setup (no admin) or run the portable single-file build.
 
 ## Features
 
@@ -143,9 +140,9 @@ GameLibrary.bat
 Build Windows artifacts (Inno Setup 6 is only needed for the Setup installer):
 
 ```bat
-pyinstaller --noconfirm GameLibrary-onedir.spec   :: dist\GameLibrary-1.3.1-Folder (folder build)
+pyinstaller --noconfirm GameLibrary-onedir.spec   :: dist\GameLibrary-1.0.0-Folder (folder build)
 pyinstaller --noconfirm GameLibrary.spec          :: dist\GameLibrary.exe (portable single file)
-iscc installer\GameLibrary.iss                    :: dist\GameLibrary-Setup-v1.3.1.exe (Inno Setup 6)
+iscc installer\GameLibrary.iss                    :: dist\GameLibrary-Setup-v1.0.0.exe (Inno Setup 6)
 ```
 
 The specs resolve `PKG_VIEWER = ..\pkg-viewer` relative to the repo, so the side-by-side layout above is required for builds.

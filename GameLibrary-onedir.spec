@@ -76,5 +76,5 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name='GameLibrary-1.3.1-Folder',
+    name='GameLibrary-1.0.0-Folder',
 )

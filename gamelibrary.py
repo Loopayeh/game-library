@@ -42,7 +42,7 @@ FA_WORD = "farsi"
 
 SHOP_NAME = "Loopayeh"
 
-APP_VERSION = "v1.3.1"  # bump on every release - the updater compares this
+APP_VERSION = "v1.0.0"  # bump on every release - the updater compares this
 UPDATE_REPO = "Loopayeh/game-library"
 SUPPORT_ADDR = "0x839a30D52Ef7D2b53e818b9931efd7FE6F472e50"  # USDT (BEP-20)
 SUPPORT_URL = ("https://link.trustwallet.com/send?coin=20000714&address="
