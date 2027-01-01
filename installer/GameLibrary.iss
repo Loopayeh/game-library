@@ -28,6 +28,13 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
+[InstallDelete]
+; Remove legacy loose web UI files from older installs (the web UI now ships
+; encrypted inside _internal\webbundle.bin). assets\logo.png / logo.ico /
+; assets_about.png are still shipped for the classic Tk window and app icon.
+Type: filesandordirs; Name: "{app}\_internal\web"
+Type: filesandordirs; Name: "{app}\web"
+
 [Files]
 ; folder build (EXE + _internal) — opens fast, no single-file extraction on every start
 Source: "..\dist\GameLibrary-1.0.0-Folder\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

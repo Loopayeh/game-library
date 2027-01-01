@@ -17,11 +17,17 @@ import time as _time
 
 # pkg-viewer sits next to this repo (…/OpenCode/pkg-viewer). Keep the old
 # D:\OpenCode path as a fallback so a moved checkout still starts.
-for _pvd in (os.path.join(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__))), "pkg-viewer"),
-        os.path.join("D:" + os.sep, "OpenCode", "pkg-viewer")):
+# This repo's own folder stays first on sys.path so local modules (updater.py)
+# win over same-named modules inside the sibling pkg-viewer checkout.
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR in sys.path:
+    sys.path.remove(_THIS_DIR)
+sys.path.insert(0, _THIS_DIR)
+for _pvd in (os.path.join(os.path.dirname(_THIS_DIR), "pkg-viewer"),
+             os.path.join("D:" + os.sep, "OpenCode", "pkg-viewer")):
     if os.path.isdir(_pvd):
-        sys.path.insert(0, _pvd)
+        if _pvd not in sys.path:
+            sys.path.append(_pvd)
         break
 from pkgviewer import (parse_pkg, read_entry_bytes, fmt_size,  # noqa: E402
                        _ps3_folder_base)
@@ -278,6 +284,17 @@ def _user_data_dir():
     except Exception:
         pass
     return d
+
+
+def _web_settings():
+    """Load the web UI's settings.json (best effort; {} when missing/broken)."""
+    try:
+        with open(os.path.join(_user_data_dir(), "settings.json"),
+                  "r", encoding="utf-8") as fh:
+            data = _json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 _CACHE_DIR = os.path.join(_user_data_dir(), "cache")
@@ -3446,7 +3463,10 @@ def run_gui():
                 root.after(0, _ui)
             except Exception:
                 pass
-        _up.check_in_background(UPDATE_REPO, _done)
+        _settings = _web_settings()
+        _repo = _up.resolve_update_repo(UPDATE_REPO,
+                                        _settings.get("update_repo", ""))
+        _up.check_in_background(_repo, _done)
 
     def _show_update_dialog(info):
         try:

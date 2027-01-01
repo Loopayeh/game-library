@@ -108,7 +108,7 @@ Game Library — CLI
 ### Where data lives
 
 - Snapshots: wherever you save them (`.gamelibrary` files, JSON with embedded covers)
-- Settings: `%LOCALAPPDATA%\Loopayeh\GameLibrary\settings.json` (includes favourites, the remembered scan sources and `update_check`)
+- Settings: `%LOCALAPPDATA%\Loopayeh\GameLibrary\settings.json` (includes favourites, the remembered scan sources, `update_check` / `update_prerelease`, and the optional `update_repo` / `github_token` overrides)
 - Auto-saved last library (restored on launch): `%LOCALAPPDATA%\Loopayeh\GameLibrary\last-library.gamelibrary`
 - Scan cache: `%LOCALAPPDATA%\Loopayeh\GameLibrary\cache\`
 - Rename / organize / revert logs: `%LOCALAPPDATA%\Loopayeh\GameLibrary\logs\`
@@ -118,7 +118,31 @@ Write `Farsi` anywhere in a game's file or folder name and it gets an `FA` chip 
 
 ## Updates
 
-The app checks GitHub Releases for `Loopayeh/game-library`. **Download + Restart** downloads the release asset named `GameLibrary.exe`, swaps it in beside the running exe via a short batch script and relaunches. Automatic checks on startup can be turned off in **About**; **Check updates** still works on demand.
+The app checks GitHub Releases for `Loopayeh/game-library` by default. **Download + Restart** downloads the release asset named `GameLibrary.exe`, swaps it in beside the running exe via a short batch script and relaunches. Automatic checks on startup can be turned off in **About**; **Check updates** still works on demand.
+
+To point the updater at another repository (for example a public release-only repository), use the `GAMELIBRARY_UPDATE_REPO` environment variable or the `update_repo` setting in `settings.json`. Priority is environment variable > setting > default `Loopayeh/game-library`; invalid values are ignored. `owner/repo`, `owner/repo.git` and full `https://github.com/owner/repo` URLs are accepted. A private repository needs a GitHub token (`GAMELIBRARY_GH_TOKEN` or `GITHUB_TOKEN` environment variable, or `"github_token"` in `settings.json`); a public repository needs none, and a rejected token is retried anonymously.
+
+## Semi-closed source / closed-source release
+
+Game Library is developed in `Loopayeh/game-library`. The source can stay private; users only need compiled release assets:
+
+1. **Keep the development repository private.** Never make it public and never attach source archives to releases.
+2. **Create a separate public release-only repository** (for example `Loopayeh/game-library-releases`) that contains only a README (what the app is, download links, install steps) and GitHub Releases with the built assets: the Setup installer (`GameLibrary-Setup-<ver>.exe`) and the portable exe (`GameLibrary.exe`). Do not push source branches or tags there.
+3. **Bump the version** in `gamelibrary.py` (`APP_VERSION`) and `installer/GameLibrary.iss` (`MyAppVersion`), update `CHANGELOG.md`, rebuild, and upload the assets to a GitHub Release tagged `v<version>` in the public release-only repository.
+4. **Point the built-in updater at the public repo** — either set `GAMELIBRARY_UPDATE_REPO=owner/game-library-releases` on the build/distribution environment, write `"update_repo": "owner/game-library-releases"` into `%LOCALAPPDATA%\Loopayeh\GameLibrary\settings.json`, or change the default `UPDATE_REPO` in `gamelibrary.py` before building.
+
+### What is protected
+
+- **No readable UI on disk:** shipped builds (`_internal\`) contain no `web\` HTML/CSS/JS files. Before PyInstaller Analysis the specs call `webbundle.ensure_bundles(ROOT)` (same code as `python tools\pack_web.py`) to inline `web\index.html`, `app.css`, `app.js`, the logo and all six format icons (data URIs) into one HTML document, zlib-compress it and encrypt it into `webbundle.bin` (SHA-256 counter-mode XOR stream cipher + truncated SHA-256 integrity tag, key derived at runtime from split parts). At runtime the app decrypts the bundle in memory and passes it to pywebview as `html=` (WebView2 `NavigateToString`); nothing is written to disk. Source/dev runs — or a missing/corrupt bundle — fall back to raw `web\index.html` via `file://`, and finally to the classic Tk window.
+- **No Python source:** Python modules are compiled to bytecode inside the PyInstaller archive with `optimize=2` (docstrings and asserts removed); `.py` files, `.spec` files and `tools\` are never placed in the installer or portable exe.
+- **Private source repository and update path:** the full source, build scripts and history stay in the private repository; self-update reads releases from the configured release-only repository and no tokens are embedded in the app.
+- **Clean upgrades:** the Setup installer's `[InstallDelete]` removes legacy loose `_internal\web` and `web` folders before copying the hardened build.
+- **Runtime assets kept:** `assets\logo.ico` (window/icon), `assets\logo.png` and `assets\assets_about.png` still ship because the classic Tk window (`--classic`), PDF export and About dialog need them; `webview\js` is pywebview's own runtime.
+
+### What is not protected
+
+- **No client-side protection is absolute.** The decryption key ships inside the app, so a determined reverse engineer can still dump the decrypted HTML/CSS/JS from WebView2 memory, inspect Python bytecode with a decompiler, or hook the running process. The packing raises the effort bar (nothing trivially copyable from `_internal\`) — it is not DRM.
+- **Never embed secrets in the app.** Do not put GitHub tokens, API keys or signing secrets in the code, settings defaults or bundle. Keep GitHub tokens in environment variables (`GAMELIBRARY_GH_TOKEN` / `GITHUB_TOKEN`) or in the user's own `settings.json`, and remember that a token typed into a shipped app is visible to that user.
 
 ## Build from source
 
@@ -145,7 +169,15 @@ pyinstaller --noconfirm GameLibrary.spec          :: dist\GameLibrary.exe (porta
 iscc installer\GameLibrary.iss                    :: dist\GameLibrary-Setup-v1.0.0.exe (Inno Setup 6)
 ```
 
-The specs resolve `PKG_VIEWER = ..\pkg-viewer` relative to the repo, so the side-by-side layout above is required for builds.
+The specs resolve `PKG_VIEWER = ..\pkg-viewer` relative to the repo, so the side-by-side layout above is required for builds. Both specs regenerate `build\web_bundles\webbundle.bin` before Analysis (also available as `python tools\pack_web.py`), bundle that encrypted file instead of raw `web\` files, and compile Python with `optimize=2`.
+
+## Tests
+
+```bat
+python -m unittest discover -s tests -v
+```
+
+31 tests cover the encrypted web bundle packer/loader, plaintext absence, tamper/corruption handling, inlined CSS/JS/logo/icon checks, runtime `html=` loading and dev fallbacks, hardened spec/installer checks, and the update-repository override (env/setting/default resolution, token retry and bridge wiring).
 
 ## Repository layout
 
@@ -153,12 +185,15 @@ The specs resolve `PKG_VIEWER = ..\pkg-viewer` relative to the repo, so the side
 | --- | --- |
 | `gamelibrary.py` | Core: parsing, scanning, cache, PDF/TXT export, organize/rename engine, CLI, classic Tk UI |
 | `gamelibrary_app.py` | pywebview host and JS bridge for the web UI |
-| `web/` | Front-end: `index.html`, `app.js`, `app.css`, format icons |
-| `updater.py` | GitHub Releases update helper |
+| `web/` | Front-end **sources** (dev mode + build-time input): `index.html`, `app.js`, `app.css`, format icons. Shipped builds carry only encrypted `webbundle.bin` |
+| `webbundle.py` | UI bundle packer + runtime loader: inlines HTML/CSS/JS/logo/icons, zlib-compresses and encrypts into `webbundle.bin`; `load_main_html()` decrypts in memory; dev fallback to `web/index.html` |
+| `tools/pack_web.py` | Build-time UI packer CLI (wraps `webbundle.ensure_bundles`); the specs run the same packer before Analysis |
+| `updater.py` | GitHub Releases update helper, update-repository override (`GAMELIBRARY_UPDATE_REPO` / `update_repo`), token + anonymous retry |
+| `tests/` | Unit tests (`python -m unittest discover -s tests -v`) |
 | `samples/` | Tiny demo fixtures for every supported format |
-| `installer/GameLibrary.iss` | Inno Setup script (per-user folder-build Setup) |
-| `assets/` | Logo and app icon |
-| `GameLibrary-onedir.spec`, `GameLibrary.spec` | PyInstaller folder / single-file specs |
+| `installer/GameLibrary.iss` | Inno Setup script (per-user folder-build Setup, legacy `web\` cleanup on upgrade) |
+| `assets/` | Logo (`logo.png`, `logo.ico`) and `assets_about.png` for the classic Tk window |
+| `GameLibrary-onedir.spec`, `GameLibrary.spec` | PyInstaller folder / single-file specs (run the packer, ship `webbundle.bin`, `optimize=2`) |
 | `docs/` | README screenshots |
 
 ## Support

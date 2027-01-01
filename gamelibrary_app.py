@@ -24,6 +24,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import gamelibrary as core  # noqa: E402
+import webbundle  # noqa: E402
 
 APP_TITLE = "Game Library  •  PS3 / PS4 / PS5  •  by Loopayeh"
 
@@ -1307,14 +1308,40 @@ class Api:
                 "fix_notes": fix_notes[:20]}
 
     # ---------------- updates ----------------
+    def _gh_token(self):
+        """GitHub token for a private repository (optional)."""
+        import updater as up
+        return (str(self.settings.get("github_token") or "").strip()
+                or up.env_gh_token())
+
+    def _update_repo(self):
+        """Release repository for the self-update check.
+
+        GAMELIBRARY_UPDATE_REPO (env) > ``update_repo`` in settings.json >
+        core.UPDATE_REPO. Point it at a public release-only repository when
+        distributing closed-source builds.
+        """
+        import updater as up
+        return up.resolve_update_repo(core.UPDATE_REPO,
+                                      self.settings.get("update_repo", ""))
+
     def check_updates(self):
         try:
             import updater as up
+            repo = self._update_repo()
             inc_pre = bool(self.settings.get("update_prerelease", False))
-            info = up.fetch_latest(core.UPDATE_REPO,
+            info = up.fetch_latest(repo, token=self._gh_token(),
                                    include_prereleases=inc_pre)
             if not info:
-                return {"ok": False, "error": "No releases found (or offline)."}
+                return {
+                    "ok": False,
+                    "error": (
+                        "Could not read GitHub Releases for %s (offline, no release yet, "
+                        "or the repository is private - set GAMELIBRARY_GH_TOKEN / a "
+                        "GitHub token in settings, or point GAMELIBRARY_UPDATE_REPO / "
+                        "the update_repo setting at a public release repository)." % repo
+                    ),
+                }
             try:
                 newer = up.is_newer(info.get("tag", ""), core.APP_VERSION)
             except Exception:
@@ -1327,8 +1354,9 @@ class Api:
     def download_update(self):
         try:
             import updater as up
+            repo = self._update_repo()
             inc_pre = bool(self.settings.get("update_prerelease", False))
-            info = up.fetch_latest(core.UPDATE_REPO,
+            info = up.fetch_latest(repo, token=self._gh_token(),
                                    include_prereleases=inc_pre)
             if not info:
                 return {"ok": False, "error": "No release info."}
@@ -1349,18 +1377,20 @@ class Api:
     def get_about(self):
         return {"version": core.APP_VERSION,
                 "addr": core.SUPPORT_ADDR,
+                "update_repo": self._update_repo(),
                 "links": [["Website / Links", "https://loopayeh.github.io/"],
                           ["GitHub Support", core.SUPPORT_URL],
                           ["Coffee (IR)", "https://coffeebede.com/loopayeh"]]}
 
 
 # ---------------------------------------------------------------------------
-def main():
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
     # CLI passthrough: the exe is windowed, so --scan/--help also work without the GUI.
-    if len(sys.argv) >= 2 and (sys.argv[1] == "--scan" or sys.argv[1] in ("--help", "-h")):
-        core.cli_main(sys.argv[1:])
+    if args and (args[0] == "--scan" or args[0] in ("--help", "-h")):
+        core.cli_main(args)
         return
-    if "--classic" in sys.argv:
+    if "--classic" in args:
         core.run_gui()
         return
     try:
@@ -1369,15 +1399,24 @@ def main():
         core.run_gui()
         return
     res = _res_dir()
-    index = os.path.join(res, "web", "index.html")
-    if not os.path.isfile(index):
-        core.run_gui()
-        return
+    html = webbundle.load_main_html(res)
+    index = None
+    if html is None:
+        # Source/dev mode (or a missing/corrupt bundle): serve the raw web/ files.
+        index = os.path.join(res, "web", "index.html")
+        if not os.path.isfile(index):
+            core.run_gui()
+            return
     api = Api()
-    win = webview.create_window(
-        APP_TITLE, url=__import__("pathlib").Path(index).as_uri(), js_api=api,
-        width=1440, height=900, min_size=(1180, 740),
-        background_color="#0d1016", text_select=True, confirm_close=False)
+    opts = dict(js_api=api, width=1440, height=900, min_size=(1180, 740),
+                background_color="#0d1016", text_select=True, confirm_close=False)
+    if html is not None:
+        # Shipped builds: decrypted, self-contained HTML (no loose web/ files).
+        win = webview.create_window(APP_TITLE, html=html, **opts)
+    else:
+        # Source/dev mode (or a damaged bundle): serve the normal web/ files.
+        win = webview.create_window(
+            APP_TITLE, url=__import__("pathlib").Path(index).as_uri(), **opts)
     api._window = win
     icon = os.path.join(res, "assets", "logo.ico")
     storage = os.path.join(core._user_data_dir(), "webview")

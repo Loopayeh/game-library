@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
+import sys as _sys
 from PyInstaller.utils.hooks import (collect_data_files, collect_dynamic_libs,
                                      collect_submodules)
 
@@ -8,14 +9,31 @@ from PyInstaller.utils.hooks import (collect_data_files, collect_dynamic_libs,
 # on this machine, while the 4.2.5 bundle starts fine.
 #
 # UI: gamelibrary_app.py (pywebview -> Edge WebView2 via WinForms/pythonnet),
-# frontend in web/ (vanilla HTML/CSS/JS). The classic Tk window stays
+# frontend sources in web/ (vanilla HTML/CSS/JS). The classic Tk window stays
 # available with --classic, and the CLI (--scan ...) works as before.
+#
+# Closed-source hardening: the web UI is NOT shipped as loose files. Before
+# Analysis this spec calls webbundle.ensure_bundles(ROOT) (same code as
+# tools/pack_web.py) to inline web/index.html + app.css + app.js (+ logo and
+# format icons as data URIs) into build/web_bundles/webbundle.bin,
+# compressed with zlib and encrypted; only that bundle ships. Raw web/ files
+# stay out of the build. Python is compiled with optimize=2 (no docstrings or
+# asserts). assets/ (logo.ico, logo.png, assets_about.png) still ships for the
+# classic Tk window and window icon.
 
 # Paths are resolved from this spec file so the repo can live anywhere.
 ROOT = os.path.abspath(SPECPATH)
 PKG_VIEWER = os.path.join(os.path.dirname(ROOT), 'pkg-viewer')
+if ROOT not in _sys.path:
+    _sys.path.insert(0, ROOT)
+import webbundle as _webbundle  # noqa: E402
+
+# Build a fresh encrypted UI bundle before Analysis (so plain
+# `python -m PyInstaller GameLibrary.spec` works without a separate step).
+_WEB_BUNDLES = _webbundle.ensure_bundles(ROOT)
 
 hiddenimports = []
+hiddenimports += ['updater', 'webbundle']
 hiddenimports += collect_submodules('PIL')
 hiddenimports += collect_submodules('reportlab')
 # pywebview bridge + pythonnet/CLR used to host the WebView2 control
@@ -24,7 +42,7 @@ hiddenimports += ['clr', 'pythonnet', 'clr_loader']
 
 datas = [
     (os.path.join(ROOT, 'assets'), 'assets'),
-    (os.path.join(ROOT, 'web'), 'web'),
+    (str(_WEB_BUNDLES['main']), '.'),
 ]
 # pywebview runtime pieces: JS bridge files, WinForms/WebView2 .NET assemblies
 # and the native WebView2Loader (the installed pywebview PyInstaller hook also
@@ -44,7 +62,7 @@ a = Analysis(
     runtime_hooks=[],
     excludes=[],
     noarchive=False,
-    optimize=0,
+    optimize=2,
 )
 pyz = PYZ(a.pure)
 
