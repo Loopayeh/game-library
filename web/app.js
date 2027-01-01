@@ -1937,6 +1937,10 @@ async function openAboutModal() {
       <input type="checkbox" id="about-update-check" ${S.settings.update_check !== false ? 'checked' : ''}>
       <span>Check for updates on startup</span>
     </label>
+    <label class="about-check" style="margin-top:6px" title="Include GitHub pre-release versions when checking for updates">
+      <input type="checkbox" id="about-update-prerelease" ${S.settings.update_prerelease === true ? 'checked' : ''}>
+      <span>Show pre-release updates</span>
+    </label>
   </div>`;
   const foot = `<button class="btn ghost" data-close>Close</button>`;
   openModal({
@@ -1953,14 +1957,22 @@ async function openAboutModal() {
         S.settings.update_check = updChk.checked;
         call('save_settings', { update_check: updChk.checked }).catch(() => {});
       });
+      const preChk = $('#about-update-prerelease', el);
+      preChk.addEventListener('change', () => {
+        S.settings.update_prerelease = preChk.checked;
+        call('save_settings', { update_prerelease: preChk.checked }).catch(() => {});
+      });
     }
   });
 }
 function openUpdateModal(r) {
   const info = r.info || {};
+  const relName = info.name || info.tag || 'New release';
+  const relTag = info.tag || '';
+  const relLabel = (relTag && !relName.toLowerCase().includes(relTag.toLowerCase())) ? `${relName} (${relTag})` : relName;
   const body = `
-    <div class="note-box">A newer version is available — you have <b>${esc(r.current)}</b>.</div>
-    <div class="field-label">${esc(info.name || info.tag || 'New release')}</div>
+    <div class="note-box">A newer version is available — you have <b>${esc(r.current)}</b>${relTag ? `, the latest is <b>${esc(relTag)}</b>` : ''}.</div>
+    <div class="field-label">${esc(relLabel)}</div>
     <div class="notes-box">${esc((info.body || '').trim() || 'No release notes.')}</div>`;
   const foot = `<button class="btn ghost" data-close>Later</button>
     <button class="btn primary" id="up-go">Download + Restart</button>`;

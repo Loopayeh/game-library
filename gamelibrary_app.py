@@ -1310,7 +1310,9 @@ class Api:
     def check_updates(self):
         try:
             import updater as up
-            info = up.fetch_latest(core.UPDATE_REPO)
+            inc_pre = bool(self.settings.get("update_prerelease", False))
+            info = up.fetch_latest(core.UPDATE_REPO,
+                                   include_prereleases=inc_pre)
             if not info:
                 return {"ok": False, "error": "No releases found (or offline)."}
             try:
@@ -1325,7 +1327,9 @@ class Api:
     def download_update(self):
         try:
             import updater as up
-            info = up.fetch_latest(core.UPDATE_REPO)
+            inc_pre = bool(self.settings.get("update_prerelease", False))
+            info = up.fetch_latest(core.UPDATE_REPO,
+                                   include_prereleases=inc_pre)
             if not info:
                 return {"ok": False, "error": "No release info."}
             asset = up.pick_exe_asset(info, (core.UPDATE_EXE,))
